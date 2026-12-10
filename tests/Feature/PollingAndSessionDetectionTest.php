@@ -1,0 +1,349 @@
+<?php
+
+use App\Contracts\MikroTikClient;
+use App\Models\AlertRule;
+use App\Models\AuditLog;
+use App\Models\CategoryTrafficSample;
+use App\Models\Device;
+use App\Models\DnsBypassEvent;
+use App\Models\DomainActivity;
+use App\Models\IspLinkCheck;
+use App\Models\Router;
+use App\Models\ServiceCategory;
+use App\Models\TrafficMetric;
+use App\Services\PollingService;
+use Illuminate\Support\Facades\Queue;
+
+function makeRouter(array $overrides = []): Router
+{
+    return Router::create(array_merge([
+        'name' => 'Test MikroTik',
+        'host' => '192.168.88.1',
+        'port' => 8728,
+        'use_ssl' => false,
+        'read_username' => 'nw_read',
+        'read_password' => 'secret-read',
+        'write_username' => 'nw_write',
+        'write_password' => 'secret-write',
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'monitored_interfaces' => ['ether1'],
+        'isp_ping_targets' => ['8.8.8.8'],
+        'connection_read_limit' => 500,
+        'polling_interval_seconds' => 60,
+        'session_timeout_minutes' => 5,
+        'technician_max_block_minutes' => 60,
+        'raw_retention_days' => 30,
+        'aggregate_retention_months' => 12,
+        'status' => 'unknown',
+        'is_active' => true,
+    ], $overrides));
+}
+
+it('polls metrics, handles counter reboot reset, detects domain sessions, CDN, DNS bypass, and ISP consecutive failures', function () {
+    Queue::fake();
+
+    ServiceCategory::create([
+        'slug' => 'sosmed',
+        'name' => 'Sosmed',
+        'color' => '#f59e0b',
+        'domain_patterns' => ['*.tiktok.com', '*.tiktokcdn.com'],
+        'is_active' => true,
+    ]);
+    ServiceCategory::create([
+        'slug' => 'download-besar',
+        'name' => 'Download Besar',
+        'color' => '#8b5cf6',
+        'domain_patterns' => [],
+        'is_active' => true,
+    ]);
+    ServiceCategory::create([
+        'slug' => 'lainnya',
+        'name' => 'Lainnya',
+        'color' => '#10b981',
+        'domain_patterns' => [],
+        'is_active' => true,
+    ]);
+
+    $router = makeRouter();
+
+    // Seed previous high counter so next poll simulates router reboot counter wrap (FR-03).
+    TrafficMetric::create([
+        'router_id' => $router->id,
+        'interface_name' => 'ether1',
+        'rx_bytes_counter' => 999_000_000,
+        'tx_bytes_counter' => 500_000_000,
+        'rx_bps' => 10_000_000,
+        'tx_bps' => 2_000_000,
+        'recorded_at' => now()->subMinute(),
+    ]);
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn([
+        'cpu_load' => 22,
+        'memory_used_mb' => 120,
+        'memory_total_mb' => 512,
+        'uptime' => '10m',
+        'version' => '6.49.15',
+    ]);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([
+        ['name' => 'ether1', 'rx_bytes' => 50_000, 'tx_bytes' => 10_000, 'running' => true],
+    ]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([
+        ['ip' => '192.168.88.20', 'mac' => 'AA:BB:CC:DD:EE:01', 'hostname' => 'LAPTOP-USER1', 'active' => true],
+    ]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        [
+            'src_ip' => '192.168.88.20',
+            'dst_ip' => '104.18.10.2',
+            'dst_port' => 443,
+            'protocol' => 'tcp',
+            'rx_bytes' => 12_000_000,
+            'tx_bytes' => 500_000,
+            'tls_host' => null,
+        ],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([
+        '104.18.10.2' => 'v16.tiktokcdn.com',
+    ]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([
+        [
+            'comment' => 'netwatch-bypass-doh',
+            'bytes' => 4096,
+            'packets' => 10,
+            'src_ip' => '192.168.88.20',
+            'dst_address' => '1.1.1.1:443',
+        ],
+    ]);
+    // 1st failed ping must NOT immediately declare ISP down (requires 3 consecutive failures per FR-18).
+    $mock->shouldReceive('pingHost')->andReturn([
+        'reachable' => false,
+        'latency_ms' => null,
+        'packet_loss_percent' => 100,
+    ]);
+
+    app()->instance(MikroTikClient::class, $mock);
+
+    $result = app(PollingService::class)->pollRouter($router);
+    expect($result['ok'])->toBeTrue();
+
+    // Reboot counter drop produces 0 bps instead of bogus negative/huge spike.
+    $latestMetric = TrafficMetric::where('router_id', $router->id)->latest('id')->first();
+    expect($latestMetric->rx_bps)->toBe(0);
+
+    // Domain activity created, matched to Sosmed, flagged as CDN estimate.
+    $activity = DomainActivity::where('router_id', $router->id)->first();
+    expect($activity)->not->toBeNull();
+    expect($activity->domain)->toBe('v16.tiktokcdn.com');
+    expect($activity->is_cdn_estimate)->toBeTrue();
+    expect($activity->status)->toBe('active');
+
+    // DNS bypass detected, flagged on device, and recorded in AuditLog (FR-10).
+    expect(DnsBypassEvent::where('source_ip', '192.168.88.20')->where('bypass_type', 'doh')->exists())->toBeTrue();
+    expect(Device::where('ip_address', '192.168.88.20')->first()->dns_bypass_suspected)->toBeTrue();
+    expect(AuditLog::where('action', 'detect_dns_bypass')->exists())->toBeTrue();
+
+    // First single ping failure stays 'up' with consecutive_failures = 1.
+    $firstCheck = IspLinkCheck::where('router_id', $router->id)->latest('id')->first();
+    expect($firstCheck->status)->toBe('up');
+    expect($firstCheck->consecutive_failures)->toBe(1);
+
+    // Poll twice more -> 3rd consecutive failure transitions ISP link to 'down' (FR-18).
+    app(PollingService::class)->pollRouter($router->fresh());
+    app(PollingService::class)->pollRouter($router->fresh());
+    $thirdCheck = IspLinkCheck::where('router_id', $router->id)->latest('id')->first();
+    expect($thirdCheck->status)->toBe('down');
+    expect($thirdCheck->consecutive_failures)->toBe(3);
+
+    // Simulate domain session aging past timeout (5 minutes) -> session ends (FR-09).
+    $activity->update(['last_seen_at' => now()->subMinutes(10)]);
+    $mockNoConn = Mockery::mock(MikroTikClient::class);
+    $mockNoConn->shouldReceive('fetchResource')->andReturn(['cpu_load' => 15, 'memory_used_mb' => 100, 'memory_total_mb' => 512, 'uptime' => '20m', 'version' => '6.49.15']);
+    $mockNoConn->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mockNoConn->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mockNoConn->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 12.5, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mockNoConn);
+
+    app(PollingService::class)->pollRouter($router->fresh());
+    expect($activity->fresh()->status)->toBe('ended');
+});
+
+it('marks router offline gracefully and triggers alert when router is unreachable', function () {
+    Queue::fake();
+
+    $router = makeRouter(['status' => 'online']);
+    AlertRule::create([
+        'router_id' => $router->id,
+        'name' => 'Router Offline',
+        'metric_type' => AlertRule::METRIC_ROUTER_OFFLINE,
+        'threshold_value' => 1,
+        'duration_minutes' => 1,
+        'cooldown_minutes' => 15,
+        'is_active' => true,
+    ]);
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andThrow(new RuntimeException('Connection refused'));
+    app()->instance(MikroTikClient::class, $mock);
+
+    $result = app(PollingService::class)->pollRouter($router);
+
+    expect($result['ok'])->toBeFalse();
+    expect($router->fresh()->status)->toBe('offline');
+    expect($router->fresh()->alertEvents()->where('event_type', 'triggered')->count())->toBe(1);
+});
+
+it('detects DNS bypass directly from active connections and marks unresolved traffic as unmonitored in the same cycle', function () {
+    Queue::fake();
+
+    $router = makeRouter();
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 10, 'memory_used_mb' => 90, 'memory_total_mb' => 512, 'uptime' => '1d', 'version' => '6.49.15']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([
+        ['ip' => '192.168.88.77', 'mac' => 'AA:BB:CC:11:22:33', 'hostname' => 'HP-BYPASS', 'active' => true],
+    ]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        // DoT connection (port 853) + unknown HTTPS destination not in router DNS cache
+        ['src_ip' => '192.168.88.77', 'dst_ip' => '1.1.1.1', 'dst_port' => 853, 'protocol' => 'tcp', 'rx_bytes' => 5_000, 'tx_bytes' => 2_000, 'tls_host' => null],
+        ['src_ip' => '192.168.88.77', 'dst_ip' => '203.0.113.55', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 4_000_000, 'tx_bytes' => 200_000, 'tls_host' => null],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 14.0, 'packet_loss_percent' => 0]);
+
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    expect(DnsBypassEvent::where('source_ip', '192.168.88.77')->where('bypass_type', 'dot')->exists())->toBeTrue();
+    $unmonitored = DomainActivity::where('domain', '(domain tidak terpantau)')->first();
+    expect($unmonitored)->not->toBeNull();
+    expect($unmonitored->is_dns_unmonitored)->toBeTrue();
+});
+
+it('still syncs DHCP/ARP devices and multi-WAN interfaces when secondary collectors fail', function () {
+    Queue::fake();
+
+    $router = makeRouter([
+        'wan_interface' => 'ether1-GMEDIA,ether7-STARLINK',
+        'monitored_interfaces' => ['ether1-GMEDIA', 'ether7-STARLINK'],
+    ]);
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 15, 'memory_used_mb' => 100, 'memory_total_mb' => 512, 'uptime' => '2d', 'version' => '6.49.15']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([
+        ['name' => 'ether1-GMEDIA', 'rx_bytes' => 10_000, 'tx_bytes' => 5_000, 'running' => true],
+        ['name' => 'ether7-STARLINK', 'rx_bytes' => 20_000, 'tx_bytes' => 8_000, 'running' => true],
+    ]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([
+        ['ip' => '172.31.253.10', 'mac' => 'AA:BB:CC:DD:EE:10', 'hostname' => 'PC-KANTOR', 'active' => true],
+    ]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([
+        ['ip' => '172.31.253.11', 'mac' => 'AA:BB:CC:DD:EE:11', 'complete' => true],
+    ]);
+    // Simulate limited policy / unsupported menu on secondary collectors.
+    $mock->shouldReceive('fetchSimpleQueues')->andThrow(new RuntimeException('not enough permissions'));
+    $mock->shouldReceive('fetchActiveConnections')->andThrow(new RuntimeException('not enough permissions'));
+    $mock->shouldReceive('fetchDnsCache')->andThrow(new RuntimeException('not enough permissions'));
+    $mock->shouldReceive('fetchFirewallCounters')->andThrow(new RuntimeException('not enough permissions'));
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+
+    app()->instance(MikroTikClient::class, $mock);
+
+    $result = app(PollingService::class)->pollRouter($router);
+
+    expect($result['ok'])->toBeTrue();
+    expect($router->wanInterfaces())->toBe(['ether1-GMEDIA', 'ether7-STARLINK']);
+    expect(Device::where('router_id', $router->id)->count())->toBe(2);
+    expect(TrafficMetric::where('router_id', $router->id)->pluck('interface_name')->all())
+        ->toEqualCanonicalizing(['ether1-GMEDIA', 'ether7-STARLINK']);
+});
+
+it('discovers routed LAN devices from Simple Queues and active connections when DHCP/ARP are empty', function () {
+    Queue::fake();
+
+    $router = makeRouter();
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '10d', 'version' => '6.49.17']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([
+        ['name' => 'IC Aris', 'target_ip' => '192.168.25.36', 'rx_bytes' => 5_000_000, 'tx_bytes' => 1_000_000, 'max_limit_up' => '1M', 'max_limit_down' => '1M'],
+    ]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        ['src_ip' => '192.168.25.201', 'dst_ip' => '57.144.151.32', 'dst_port' => 443, 'protocol' => 'udp', 'rx_bytes' => 12_000_000, 'tx_bytes' => 2_000_000, 'tls_host' => null],
+        // Non-host/broadcast/public IPs and router's own upstream DNS must be ignored.
+        ['src_ip' => '0.0.0.0', 'dst_ip' => '1.1.1.1', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 9_000_000, 'tx_bytes' => 9_000_000, 'tls_host' => null],
+        ['src_ip' => '10.10.20.255', 'dst_ip' => '10.10.20.1', 'dst_port' => 137, 'protocol' => 'udp', 'rx_bytes' => 500, 'tx_bytes' => 500, 'tls_host' => null],
+        ['src_ip' => '8.8.8.8', 'dst_ip' => '192.168.25.201', 'dst_port' => 53, 'protocol' => 'udp', 'rx_bytes' => 500, 'tx_bytes' => 500, 'tls_host' => null],
+        ['src_ip' => $router->host, 'dst_ip' => '202.134.0.155', 'dst_port' => 53, 'protocol' => 'udp', 'rx_bytes' => 500, 'tx_bytes' => 500, 'tls_host' => null],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 23.0, 'packet_loss_percent' => 0]);
+
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    $aris = Device::where('ip_address', '192.168.25.36')->first();
+    $client201 = Device::where('ip_address', '192.168.25.201')->first();
+
+    expect($aris)->not->toBeNull();
+    expect($aris->hostname)->toBe('IC Aris');
+    expect($aris->bandwidth_limit_down)->toBe('1M');
+    expect($client201)->not->toBeNull();
+    expect($client201->is_online)->toBeTrue();
+    expect($client201->current_rx_bps)->toBeGreaterThan(0);
+    expect(Device::where('ip_address', '8.8.8.8')->exists())->toBeFalse();
+    expect(Device::where('ip_address', '0.0.0.0')->exists())->toBeFalse();
+    expect(Device::where('ip_address', '10.10.20.255')->exists())->toBeFalse();
+    expect(DnsBypassEvent::where('source_ip', $router->host)->exists())->toBeFalse();
+});
+
+it('ignores catch-all firewall mangle counters that have no matcher so category stats stay accurate', function () {
+    Queue::fake();
+
+    ServiceCategory::create([
+        'slug' => 'game-online',
+        'name' => 'Game Online',
+        'color' => '#ef4444',
+        'domain_patterns' => ['*.roblox.com'],
+        'firewall_rule_comment' => 'netwatch-cat-game',
+        'is_active' => true,
+    ]);
+
+    $router = makeRouter();
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.17']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([
+        ['comment' => 'netwatch-cat-game', 'bytes' => 5_000_000_000, 'packets' => 500_000, 'src_ip' => null, 'dst_address' => null, 'has_matcher' => false],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 12.0, 'packet_loss_percent' => 0]);
+
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+    app(PollingService::class)->pollRouter($router->fresh());
+
+    expect(CategoryTrafficSample::where('router_id', $router->id)->count())->toBe(0);
+});

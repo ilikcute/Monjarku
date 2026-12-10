@@ -1,0 +1,209 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Device;
+use App\Services\ActiveRouterResolver;
+use App\Services\AuditLogger;
+use App\Services\BandwidthCalculator;
+use App\Services\RouterControlService;
+use DomainException;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
+use Inertia\Inertia;
+use Inertia\Response;
+
+class DeviceController extends Controller
+{
+    public function __construct(
+        private readonly BandwidthCalculator $calculator,
+        private readonly RouterControlService $control,
+        private readonly AuditLogger $audit,
+        private readonly ActiveRouterResolver $routerResolver,
+    ) {}
+
+    public function index(Request $request): Response
+    {
+        $routers = $this->routerResolver->resolveRouters($request);
+        $routerIds = $routers->pluck('id')->all();
+        $search = trim((string) $request->query('search', ''));
+        $status = (string) $request->query('status', 'all');
+        $sortBy = (string) $request->query('sort', 'bandwidth');
+        $direction = strtolower((string) $request->query('dir', 'desc')) === 'asc' ? 'asc' : 'desc';
+
+        $query = Device::query()
+            ->with('router:id,name')
+            ->when($routerIds !== [], fn ($q) => $q->whereIn('router_id', $routerIds));
+
+        if ($search !== '') {
+            $query->where(function ($q) use ($search) {
+                $q->where('ip_address', 'like', "%{$search}%")
+                    ->orWhere('mac_address', 'like', "%{$search}%")
+                    ->orWhere('hostname', 'like', "%{$search}%")
+                    ->orWhere('custom_label', 'like', "%{$search}%");
+            });
+        }
+
+        match ($status) {
+            'online' => $query->where('is_online', true),
+            'offline' => $query->where('is_online', false),
+            'blocked' => $query->where('is_blocked', true),
+            'limited' => $query->whereNotNull('bandwidth_limit_down'),
+            'protected' => $query->where('is_protected', true),
+            default => null,
+        };
+
+        // Explicit allow-list for ORDER BY to prevent SQL injection.
+        match ($sortBy) {
+            'ip' => $query->orderBy('ip_address', $direction),
+            'hostname' => $query->orderBy('hostname', $direction),
+            'last_seen' => $query->orderBy('last_seen_at', $direction),
+            default => $query->orderByRaw("(current_rx_bps + current_tx_bps) {$direction}"),
+        };
+
+        $devices = $query->orderBy('id')->paginate(20)->withQueryString();
+
+        return Inertia::render('Devices/Index', [
+            'devices' => $devices->through(fn (Device $d) => [
+                'id' => $d->id,
+                'router_id' => $d->router_id,
+                'router_name' => $d->router?->name ?? '-',
+                'ip_address' => $d->ip_address,
+                'mac_address' => $d->mac_address ?? '-',
+                'hostname' => $d->hostname ?? '-',
+                'custom_label' => $d->custom_label,
+                'display_name' => $d->displayName(),
+                'is_online' => $d->is_online,
+                'is_protected' => $d->is_protected,
+                'is_blocked' => $d->is_blocked,
+                'blocked_until' => $d->blocked_until?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y'),
+                'block_reason' => $d->block_reason,
+                'bandwidth_limit_up' => $d->bandwidth_limit_up,
+                'bandwidth_limit_down' => $d->bandwidth_limit_down,
+                'dns_bypass_suspected' => $d->dns_bypass_suspected,
+                'download_formatted' => $this->calculator->formatRate($d->current_rx_bps),
+                'upload_formatted' => $this->calculator->formatRate($d->current_tx_bps),
+                'total_bps' => $d->current_rx_bps + $d->current_tx_bps,
+                'last_seen_at' => $d->last_seen_at?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y') ?? '-',
+            ]),
+            'filters' => [
+                'search' => $search,
+                'status' => $status,
+                'sort' => $sortBy,
+                'dir' => $direction,
+            ],
+            'technicianMaxBlockMinutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
+        ]);
+    }
+
+    public function update(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('label-devices');
+
+        $data = $request->validate([
+            'custom_label' => ['nullable', 'string', 'max:120'],
+            'is_protected' => ['required', 'boolean'],
+        ]);
+
+        $before = [
+            'custom_label' => $device->custom_label,
+            'is_protected' => $device->is_protected,
+        ];
+
+        $device->update([
+            'custom_label' => $data['custom_label'] ?: null,
+            'is_protected' => $data['is_protected'],
+        ]);
+
+        $this->audit->record(
+            actor: $request->user(),
+            action: 'update_device_label',
+            targetType: 'device',
+            targetLabel: "{$device->displayName()} [{$device->ip_address}]",
+            beforeState: $before,
+            afterState: ['custom_label' => $device->custom_label, 'is_protected' => $device->is_protected],
+        );
+
+        return back()->with('success', "Perangkat {$device->displayName()} berhasil diperbarui.");
+    }
+
+    public function limit(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('limit-bandwidth');
+
+        $data = $request->validate([
+            'max_limit_up' => ['required', 'string', 'regex:/^\d{1,5}[kMG]?$/'],
+            'max_limit_down' => ['required', 'string', 'regex:/^\d{1,5}[kMG]?$/'],
+            'reason' => ['nullable', 'string', 'max:200'],
+        ], [
+            'max_limit_up.regex' => 'Format limit upload harus seperti 2M, 5M, atau 512k.',
+            'max_limit_down.regex' => 'Format limit download harus seperti 5M, 10M, atau 1024k.',
+        ]);
+
+        try {
+            $this->control->applyBandwidthLimit(
+                $request->user(),
+                $device,
+                $data['max_limit_up'],
+                $data['max_limit_down'],
+                $data['reason'] ?? null
+            );
+
+            return back()->with('success', "Limit bandwidth {$data['max_limit_up']}/{$data['max_limit_down']} berhasil diterapkan ke {$device->displayName()}.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function removeLimit(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('limit-bandwidth');
+
+        try {
+            $this->control->removeBandwidthLimit($request->user(), $device);
+
+            return back()->with('success', "Limit bandwidth pada {$device->displayName()} berhasil dihapus.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function block(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('block-device');
+
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'min:3', 'max:200'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:10080'],
+        ], [
+            'reason.required' => 'Alasan pemblokiran wajib diisi.',
+        ]);
+
+        try {
+            $this->control->blockDevice(
+                $request->user(),
+                $device,
+                $data['reason'],
+                isset($data['duration_minutes']) ? (int) $data['duration_minutes'] : null
+            );
+
+            return back()->with('success', "Perangkat {$device->displayName()} berhasil diblokir.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function unblock(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('unblock-device');
+
+        try {
+            $this->control->unblockDevice($request->user(), $device);
+
+            return back()->with('success', "Blokir perangkat {$device->displayName()} berhasil dibuka.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+}

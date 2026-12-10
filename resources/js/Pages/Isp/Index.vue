@@ -1,0 +1,137 @@
+<script setup>
+import { computed } from 'vue';
+import { Head } from '@inertiajs/vue3';
+import AppLayout from '@/Layouts/AppLayout.vue';
+import BarChart from '@/Components/BarChart.vue';
+import InfoTooltip from '@/Components/InfoTooltip.vue';
+import { Activity, AlertCircle, CheckCircle2 } from 'lucide-vue-next';
+
+const props = defineProps({
+    primaryTarget: { type: String, default: '8.8.8.8' },
+    targets: { type: Array, default: () => [] },
+    chart: { type: Object, default: () => ({ labels: [], latency: [], packet_loss: [] }) },
+    outages: { type: Array, default: () => [] },
+});
+
+const latencyDatasets = computed(() => [
+    {
+        label: 'Latency (ms)',
+        data: props.chart.latency,
+        backgroundColor: 'rgba(37, 99, 235, 0.7)',
+        borderRadius: 4,
+    },
+    {
+        label: 'Packet Loss (%)',
+        data: props.chart.packet_loss,
+        backgroundColor: 'rgba(239, 68, 68, 0.75)',
+        borderRadius: 4,
+    },
+]);
+</script>
+
+<template>
+    <Head title="Pemantauan Link ISP" />
+    <AppLayout>
+        <template #header>
+            <h1 class="text-lg font-bold tracking-tight">Pemantauan Status Link ISP</h1>
+        </template>
+
+        <div class="space-y-6">
+            <!-- Target Status Cards -->
+            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div
+                    v-for="t in targets"
+                    :key="`${t.router_id}-${t.target}`"
+                    class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                >
+                    <div class="flex items-center justify-between">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <Activity class="h-5 w-5 text-blue-600" />
+                            <span class="font-mono text-base font-bold">{{ t.target }}</span>
+                            <span
+                                v-if="t.router_name"
+                                class="rounded bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"
+                            >
+                                {{ t.router_name }}
+                            </span>
+                        </div>
+                        <span
+                            :class="[
+                                'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold uppercase',
+                                t.status === 'up'
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                    : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                            ]"
+                        >
+                            <CheckCircle2 v-if="t.status === 'up'" class="h-3.5 w-3.5" />
+                            <AlertCircle v-else class="h-3.5 w-3.5" />
+                            {{ t.status }}
+                        </span>
+                    </div>
+
+                    <div class="mt-4 grid grid-cols-3 gap-3 text-sm">
+                        <div>
+                            <div class="text-xs text-slate-500">
+                                Latency
+                                <InfoTooltip text="Waktu tempuh paket ping pulang-pergi (ms). Semakin kecil semakin responsif." />
+                            </div>
+                            <div class="mt-0.5 text-lg font-bold">{{ t.latency_ms !== null ? `${t.latency_ms} ms` : '-' }}</div>
+                        </div>
+                        <div>
+                            <div class="text-xs text-slate-500">Packet Loss</div>
+                            <div class="mt-0.5 text-lg font-bold">{{ t.packet_loss_percent }}%</div>
+                        </div>
+                        <div>
+                            <div class="text-xs text-slate-500">Uptime 24 Jam</div>
+                            <div class="mt-0.5 text-lg font-bold text-emerald-600 dark:text-emerald-400">{{ t.uptime_24h_percent }}%</div>
+                        </div>
+                    </div>
+                    <p class="mt-3 text-[11px] text-slate-400">Pemeriksaan terakhir: {{ t.checked_at }}</p>
+                </div>
+            </div>
+
+            <!-- Latency & Packet Loss Chart -->
+            <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <h2 class="text-base font-semibold">Grafik Latency &amp; Packet Loss 24 Jam ({{ primaryTarget }})</h2>
+                <p class="mb-4 text-xs text-slate-500 dark:text-slate-400">
+                    Link hanya dinyatakan putus (DOWN) setelah beberapa kali ping gagal berturut-turut untuk menghindari alarm palsu.
+                </p>
+                <BarChart v-if="chart.labels.length > 0" type="bar" :labels="chart.labels" :datasets="latencyDatasets" />
+                <p v-else class="py-10 text-center text-sm text-slate-500">Belum ada riwayat pemeriksaan ISP.</p>
+            </div>
+
+            <!-- Outage History Table (Bukti ke ISP) -->
+            <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+                    <h2 class="text-base font-semibold">Riwayat Gangguan Link ISP</h2>
+                    <p class="text-xs text-slate-500 dark:text-slate-400">
+                        Catatan waktu gangguan dapat digunakan sebagai bukti resmi saat melapor ke penyedia ISP.
+                    </p>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-sm">
+                        <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
+                            <tr>
+                                <th class="px-4 py-3">Waktu Kejadian</th>
+                                <th class="px-4 py-3">Target Ping</th>
+                                <th class="px-4 py-3">Packet Loss</th>
+                                <th class="px-4 py-3">Gagal Berturut-turut</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                            <tr v-for="o in outages" :key="o.id">
+                                <td class="px-4 py-3 font-medium">{{ o.checked_at }}</td>
+                                <td class="px-4 py-3 font-mono text-xs">{{ o.target }}</td>
+                                <td class="px-4 py-3 font-semibold text-rose-600 dark:text-rose-400">{{ o.packet_loss_percent }}%</td>
+                                <td class="px-4 py-3">{{ o.consecutive_failures }}x</td>
+                            </tr>
+                            <tr v-if="outages.length === 0">
+                                <td colspan="4" class="px-4 py-8 text-center text-sm text-slate-500">Tidak ada catatan gangguan ISP.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </AppLayout>
+</template>

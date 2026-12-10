@@ -1,0 +1,777 @@
+<?php
+
+namespace App\Services\MikroTik;
+
+use App\Contracts\MikroTikClient;
+use App\Models\Router;
+use InvalidArgumentException;
+use RuntimeException;
+
+/**
+ * Pure PHP MikroTik RouterOS v6 binary API client (ports 8728 TCP / 8729 TLS).
+ * Uses PHP stream sockets so it works without ext-sockets.
+ */
+class RouterOsV6Client implements MikroTikClient
+{
+    private const CONNECT_TIMEOUT = 5;
+
+    private const STREAM_TIMEOUT = 8;
+
+    private const BLOCK_LIST_NAME = 'netwatch-blocked';
+
+    public function testConnection(Router $router, string $mode = 'read'): array
+    {
+        try {
+            $socket = $this->connectAndLogin($router, $mode);
+            try {
+                $resource = $this->command($socket, '/system/resource/print');
+                $identity = $this->command($socket, '/system/identity/print');
+
+                // Verify write privilege lightly without mutating router state.
+                if ($mode === 'write') {
+                    $this->command($socket, '/queue/simple/print', ['=.proplist=.id,name']);
+                }
+
+                return [
+                    'ok' => true,
+                    'message' => $mode === 'write'
+                        ? 'Koneksi API tulis berhasil dan memiliki akses kontrol.'
+                        : 'Koneksi API baca berhasil.',
+                    'version' => $resource[0]['version'] ?? null,
+                    'identity' => $identity[0]['name'] ?? null,
+                ];
+            } finally {
+                fclose($socket);
+            }
+        } catch (\Throwable $e) {
+            return [
+                'ok' => false,
+                'message' => $e->getMessage(),
+            ];
+        }
+    }
+
+    public function fetchResource(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/system/resource/print');
+        $row = $rows[0] ?? [];
+
+        $totalBytes = (int) ($row['total-memory'] ?? 0);
+        $freeBytes = (int) ($row['free-memory'] ?? 0);
+        $usedMb = (int) round(max(0, $totalBytes - $freeBytes) / 1048576);
+        $totalMb = (int) round($totalBytes / 1048576);
+
+        return [
+            'cpu_load' => min(100, max(0, (int) ($row['cpu-load'] ?? 0))),
+            'memory_used_mb' => $usedMb,
+            'memory_total_mb' => $totalMb,
+            'uptime' => (string) ($row['uptime'] ?? '-'),
+            'version' => (string) ($row['version'] ?? 'RouterOS v6'),
+        ];
+    }
+
+    public function fetchInterfaces(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/interface/print', [
+            '=.proplist=name,rx-byte,tx-byte,running',
+        ]);
+
+        return array_values(array_filter(array_map(function (array $row): ?array {
+            $name = $row['name'] ?? null;
+            if (! $name) {
+                return null;
+            }
+
+            return [
+                'name' => (string) $name,
+                'rx_bytes' => max(0, (int) ($row['rx-byte'] ?? 0)),
+                'tx_bytes' => max(0, (int) ($row['tx-byte'] ?? 0)),
+                'running' => ($row['running'] ?? 'false') === 'true',
+            ];
+        }, $rows)));
+    }
+
+    public function fetchDhcpLeases(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/ip/dhcp-server/lease/print', [
+            '=.proplist=address,mac-address,host-name,status',
+        ]);
+
+        return array_values(array_filter(array_map(function (array $row): ?array {
+            $ip = $row['address'] ?? null;
+            if (! $ip || ! filter_var($ip, FILTER_VALIDATE_IP)) {
+                return null;
+            }
+
+            return [
+                'ip' => $ip,
+                'mac' => isset($row['mac-address']) ? strtoupper((string) $row['mac-address']) : null,
+                'hostname' => isset($row['host-name']) && $row['host-name'] !== '' ? (string) $row['host-name'] : null,
+                'active' => ($row['status'] ?? '') === 'bound',
+            ];
+        }, $rows)));
+    }
+
+    public function fetchArpEntries(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/ip/arp/print', [
+            '=.proplist=address,mac-address,complete,invalid,disabled',
+        ]);
+
+        return array_values(array_filter(array_map(function (array $row): ?array {
+            $ip = $row['address'] ?? null;
+            if (! $ip || ! filter_var($ip, FILTER_VALIDATE_IP)) {
+                return null;
+            }
+
+            $mac = isset($row['mac-address']) && $row['mac-address'] !== ''
+                ? strtoupper((string) $row['mac-address'])
+                : null;
+            $invalid = ($row['invalid'] ?? 'false') === 'true';
+            $disabled = ($row['disabled'] ?? 'false') === 'true';
+            $complete = array_key_exists('complete', $row)
+                ? $row['complete'] === 'true'
+                : ($mac !== null && ! $invalid && ! $disabled);
+
+            return [
+                'ip' => $ip,
+                'mac' => $mac,
+                'complete' => $complete,
+            ];
+        }, $rows)));
+    }
+
+    public function fetchSimpleQueues(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/queue/simple/print', [
+            '=.proplist=name,target,bytes,max-limit',
+        ]);
+
+        $result = [];
+        foreach ($rows as $row) {
+            $target = trim((string) ($row['target'] ?? ''));
+            $firstTarget = explode(',', $target)[0];
+            [$targetIp, $prefix] = array_pad(explode('/', $firstTarget), 2, '32');
+
+            // Skip global/subnet/broadcast queues (e.g. 0.0.0.0/0, 192.168.25.0/24) so only host /32 queues map to devices.
+            $lastOctet = str_contains($targetIp, '.') ? (int) substr($targetIp, strrpos($targetIp, '.') + 1) : -1;
+            if (
+                ! filter_var($targetIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+                || $targetIp === '0.0.0.0'
+                || (int) $prefix !== 32
+                || $lastOctet === 0
+                || $lastOctet === 255
+            ) {
+                continue;
+            }
+
+            // RouterOS reports Simple Queue bytes as "upload/download" (tx/rx from client perspective).
+            [$txBytes, $rxBytes] = array_pad(explode('/', (string) ($row['bytes'] ?? '0/0')), 2, '0');
+            [$maxUp, $maxDown] = array_pad(explode('/', (string) ($row['max-limit'] ?? '/')), 2, null);
+
+            $result[] = [
+                'name' => (string) ($row['name'] ?? "queue-{$targetIp}"),
+                'target_ip' => $targetIp,
+                'rx_bytes' => max(0, (int) $rxBytes),
+                'tx_bytes' => max(0, (int) $txBytes),
+                'max_limit_up' => $this->normalizeQueueRate($maxUp),
+                'max_limit_down' => $this->normalizeQueueRate($maxDown),
+            ];
+        }
+
+        return $result;
+    }
+
+    public function fetchActiveConnections(Router $router, int $limit = 500): array
+    {
+        $rows = $this->run($router, 'read', '/ip/firewall/connection/print', [
+            '=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes,connection-mark',
+        ]);
+
+        $result = [];
+        foreach (array_slice($rows, 0, max(1, $limit)) as $row) {
+            [$srcIp] = $this->splitAddressPort((string) ($row['src-address'] ?? ''));
+            [$dstIp, $dstPort] = $this->splitAddressPort((string) ($row['dst-address'] ?? ''));
+
+            if (! $srcIp || ! $dstIp) {
+                continue;
+            }
+
+            $result[] = [
+                'src_ip' => $srcIp,
+                'dst_ip' => $dstIp,
+                'dst_port' => $dstPort,
+                'protocol' => (string) ($row['protocol'] ?? 'tcp'),
+                'tx_bytes' => max(0, (int) ($row['orig-bytes'] ?? 0)),
+                'rx_bytes' => max(0, (int) ($row['repl-bytes'] ?? 0)),
+                'tls_host' => null,
+            ];
+        }
+
+        return $result;
+    }
+
+    public function fetchDnsCache(Router $router): array
+    {
+        // RouterOS v6.49+ uses "name,type,data" (no "address" field; requesting unknown proplist fails).
+        $rows = $this->run($router, 'read', '/ip/dns/cache/print', [
+            '=.proplist=name,type,data',
+        ]);
+
+        // Map CNAME target -> original requested alias so CDN A-records resolve back to real app domains (e.g. tiktokcdn.com).
+        $cnameReverse = [];
+        $ipToDomain = [];
+
+        foreach ($rows as $row) {
+            $name = strtolower(trim((string) ($row['name'] ?? '')));
+            $data = strtolower(trim((string) ($row['data'] ?? '')));
+            $type = strtoupper((string) ($row['type'] ?? ''));
+
+            if ($name === '' || $data === '') {
+                continue;
+            }
+
+            if ($type === 'CNAME') {
+                $cnameReverse[$data] = $name;
+            } elseif (filter_var($data, FILTER_VALIDATE_IP)) {
+                $ipToDomain[$data] = $name;
+            }
+        }
+
+        // Walk reverse CNAME chain (max 5 hops) to surface the user-facing domain name.
+        foreach ($ipToDomain as $ip => $domain) {
+            $hops = 0;
+            while (isset($cnameReverse[$domain]) && $hops < 5) {
+                $domain = $cnameReverse[$domain];
+                $hops++;
+            }
+            $ipToDomain[$ip] = $domain;
+        }
+
+        return $ipToDomain;
+    }
+
+    public function fetchFirewallCounters(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/ip/firewall/filter/print', [
+            '=.proplist=comment,bytes,packets,src-address,dst-address,dst-address-list,dst-port,layer7-protocol,tls-host',
+        ]);
+        $mangle = $this->run($router, 'read', '/ip/firewall/mangle/print', [
+            '=.proplist=comment,bytes,packets,src-address,dst-address,dst-address-list,dst-port,layer7-protocol,tls-host',
+        ]);
+
+        $result = [];
+        foreach (array_merge($rows, $mangle) as $row) {
+            $comment = trim((string) ($row['comment'] ?? ''));
+            if ($comment === '' || ! str_starts_with($comment, 'netwatch-')) {
+                continue;
+            }
+
+            $hasMatcher = filled($row['dst-address-list'] ?? null)
+                || filled($row['dst-address'] ?? null)
+                || filled($row['dst-port'] ?? null)
+                || filled($row['layer7-protocol'] ?? null)
+                || filled($row['tls-host'] ?? null);
+
+            $result[] = [
+                'comment' => $comment,
+                'bytes' => max(0, (int) ($row['bytes'] ?? 0)),
+                'packets' => max(0, (int) ($row['packets'] ?? 0)),
+                'src_ip' => isset($row['src-address']) && filter_var($row['src-address'], FILTER_VALIDATE_IP) ? $row['src-address'] : null,
+                'dst_address' => isset($row['dst-address']) ? (string) $row['dst-address'] : null,
+                'has_matcher' => $hasMatcher,
+            ];
+        }
+
+        return $result;
+    }
+
+    public function pingHost(Router $router, string $target, int $count = 4): array
+    {
+        $this->assertSafeHostOrIp($target);
+        $count = max(1, min(10, $count));
+
+        $rows = $this->run($router, 'read', '/ping', [
+            '=address='.$target,
+            '=count='.(string) $count,
+        ]);
+
+        $received = 0;
+        $latencies = [];
+
+        foreach ($rows as $row) {
+            if (isset($row['received'])) {
+                $received = (int) $row['received'];
+            } elseif (isset($row['time'])) {
+                $received++;
+            }
+
+            if (isset($row['time']) && preg_match('/(\d+(?:\.\d+)?)\s*ms/i', (string) $row['time'], $m)) {
+                $latencies[] = (float) $m[1];
+            } elseif (isset($row['avg-rtt']) && preg_match('/(\d+(?:\.\d+)?)\s*ms/i', (string) $row['avg-rtt'], $m)) {
+                $latencies[] = (float) $m[1];
+            }
+        }
+
+        $loss = (int) round((($count - min($count, $received)) / $count) * 100);
+        $avgLatency = count($latencies) > 0 ? round(array_sum($latencies) / count($latencies), 2) : null;
+
+        return [
+            'reachable' => $received > 0,
+            'latency_ms' => $avgLatency,
+            'packet_loss_percent' => max(0, min(100, $loss)),
+        ];
+    }
+
+    public function setSimpleQueueLimit(Router $router, string $ip, string $queueName, string $maxLimitUp, string $maxLimitDown): void
+    {
+        $this->assertValidIp($ip);
+        $this->assertSafeRate($maxLimitUp);
+        $this->assertSafeRate($maxLimitDown);
+        $safeName = $this->sanitizeTag($queueName);
+        $target = "{$ip}/32";
+        $maxLimit = "{$maxLimitUp}/{$maxLimitDown}";
+
+        $socket = $this->connectAndLogin($router, 'write');
+        try {
+            $existing = $this->command($socket, '/queue/simple/print', [
+                '?name='.$safeName,
+                '=.proplist=.id',
+            ]);
+
+            if (! empty($existing[0]['.id'])) {
+                $this->command($socket, '/queue/simple/set', [
+                    '=.id='.$existing[0]['.id'],
+                    '=target='.$target,
+                    '=max-limit='.$maxLimit,
+                ]);
+            } else {
+                $this->command($socket, '/queue/simple/add', [
+                    '=name='.$safeName,
+                    '=target='.$target,
+                    '=max-limit='.$maxLimit,
+                    '=comment=Managed by NetWatch',
+                ]);
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    public function removeSimpleQueue(Router $router, string $queueName): void
+    {
+        $safeName = $this->sanitizeTag($queueName);
+        $socket = $this->connectAndLogin($router, 'write');
+        try {
+            $existing = $this->command($socket, '/queue/simple/print', [
+                '?name='.$safeName,
+                '=.proplist=.id',
+            ]);
+
+            foreach ($existing as $row) {
+                if (! empty($row['.id'])) {
+                    $this->command($socket, '/queue/simple/remove', ['=.id='.$row['.id']]);
+                }
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    public function addBlockedAddress(Router $router, string $ip, string $comment, ?int $durationMinutes = null): void
+    {
+        $this->assertValidIp($ip);
+        $safeComment = $this->sanitizeComment($comment);
+
+        $socket = $this->connectAndLogin($router, 'write');
+        try {
+            $existing = $this->command($socket, '/ip/firewall/address-list/print', [
+                '?list='.self::BLOCK_LIST_NAME,
+                '?address='.$ip,
+                '=.proplist=.id',
+            ]);
+
+            $params = [
+                '=list='.self::BLOCK_LIST_NAME,
+                '=address='.$ip,
+                '=comment='.$safeComment,
+            ];
+
+            if ($durationMinutes !== null && $durationMinutes > 0) {
+                $params[] = '=timeout='.($durationMinutes * 60).'s';
+            }
+
+            if (! empty($existing[0]['.id'])) {
+                $this->command($socket, '/ip/firewall/address-list/set', array_merge(
+                    ['=.id='.$existing[0]['.id']],
+                    $params
+                ));
+            } else {
+                $this->command($socket, '/ip/firewall/address-list/add', $params);
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    public function removeBlockedAddress(Router $router, string $ip): void
+    {
+        $this->assertValidIp($ip);
+        $socket = $this->connectAndLogin($router, 'write');
+        try {
+            $existing = $this->command($socket, '/ip/firewall/address-list/print', [
+                '?list='.self::BLOCK_LIST_NAME,
+                '?address='.$ip,
+                '=.proplist=.id',
+            ]);
+
+            foreach ($existing as $row) {
+                if (! empty($row['.id'])) {
+                    $this->command($socket, '/ip/firewall/address-list/remove', ['=.id='.$row['.id']]);
+                }
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    /**
+     * @param  array<int, string>  $params
+     * @return array<int, array<string, string>>
+     */
+    private function run(Router $router, string $mode, string $command, array $params = []): array
+    {
+        $socket = $this->connectAndLogin($router, $mode);
+        try {
+            return $this->command($socket, $command, $params);
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    /**
+     * @return resource
+     */
+    private function connectAndLogin(Router $router, string $mode)
+    {
+        $username = $mode === 'write' ? $router->write_username : $router->read_username;
+        $password = $mode === 'write' ? $router->write_password : $router->read_password;
+
+        if (blank($username) || blank($password)) {
+            throw new RuntimeException($mode === 'write'
+                ? 'Kredensial API tulis MikroTik belum diatur di Pengaturan Router.'
+                : 'Kredensial API baca MikroTik belum diatur di Pengaturan Router.');
+        }
+
+        $scheme = $router->use_ssl ? 'ssl' : 'tcp';
+        $endpoint = "{$scheme}://{$router->host}:{$router->port}";
+
+        // shortcut: internal RouterOS boxes often use self-signed certificates; enable verify_peer once an internal CA bundle is configured.
+        $context = stream_context_create([
+            'ssl' => [
+                'verify_peer' => false,
+                'verify_peer_name' => false,
+                'allow_self_signed' => true,
+            ],
+        ]);
+
+        $errno = 0;
+        $errstr = '';
+        $socket = @stream_socket_client(
+            $endpoint,
+            $errno,
+            $errstr,
+            self::CONNECT_TIMEOUT,
+            STREAM_CLIENT_CONNECT,
+            $context
+        );
+
+        if (! is_resource($socket)) {
+            throw new RuntimeException("Router tidak dapat dijangkau di {$router->host}:{$router->port} ({$errstr}).");
+        }
+
+        stream_set_timeout($socket, self::STREAM_TIMEOUT);
+
+        // RouterOS v6.43+ plaintext login over encrypted/internal channel.
+        $this->writeSentence($socket, [
+            '/login',
+            '=name='.$username,
+            '=password='.$password,
+        ]);
+
+        try {
+            $reply = $this->readResponse($socket);
+        } catch (RuntimeException $e) {
+            if (str_contains($e->getMessage(), 'terputus secara tidak terduga')) {
+                $localEndpoint = @stream_socket_get_name($socket, false) ?: 'IP server ini';
+                $localIp = explode(':', (string) $localEndpoint)[0];
+                fclose($socket);
+                throw new RuntimeException(
+                    "Koneksi port {$router->port} tersambung lalu langsung ditutup MikroTik (EOF). "
+                    ."Pastikan di MikroTik (/ip service -> api) kolom 'Available From' mengizinkan IP server ({$localIp}) atau kosongkan, "
+                    .'dan cek apakah port tersebut memakai SSL (api-ssl).',
+                    previous: $e
+                );
+            }
+            fclose($socket);
+            throw $e;
+        }
+
+        // Fallback for RouterOS v6 < 6.43 challenge-response login.
+        if (isset($reply['done']['ret'])) {
+            $challenge = pack('H*', $reply['done']['ret']);
+            $hash = '00'.md5("\x00".$password.$challenge);
+            $this->writeSentence($socket, [
+                '/login',
+                '=name='.$username,
+                '=response='.$hash,
+            ]);
+            $this->readResponse($socket);
+        }
+
+        return $socket;
+    }
+
+    /**
+     * @param  resource  $socket
+     * @param  array<int, string>  $params
+     * @return array<int, array<string, string>>
+     */
+    private function command($socket, string $command, array $params = []): array
+    {
+        $this->writeSentence($socket, array_merge([$command], $params));
+        $response = $this->readResponse($socket);
+
+        return $response['rows'];
+    }
+
+    /**
+     * @param  resource  $socket
+     * @param  array<int, string>  $words
+     */
+    private function writeSentence($socket, array $words): void
+    {
+        foreach ($words as $word) {
+            $this->writeWord($socket, $word);
+        }
+        $this->writeWord($socket, '');
+    }
+
+    /**
+     * @param  resource  $socket
+     */
+    private function writeWord($socket, string $word): void
+    {
+        $len = strlen($word);
+        if ($len < 0x80) {
+            $prefix = chr($len);
+        } elseif ($len < 0x4000) {
+            $prefix = pack('n', $len | 0x8000);
+        } elseif ($len < 0x200000) {
+            $prefix = chr(($len >> 16) | 0xC0).chr(($len >> 8) & 0xFF).chr($len & 0xFF);
+        } elseif ($len < 0x10000000) {
+            $prefix = pack('N', $len | 0xE0000000);
+        } else {
+            $prefix = chr(0xF0).pack('N', $len);
+        }
+
+        $payload = $prefix.$word;
+        $written = @fwrite($socket, $payload);
+        if ($written === false || $written < strlen($payload)) {
+            throw new RuntimeException('Gagal mengirim perintah ke API MikroTik.');
+        }
+    }
+
+    /**
+     * @param  resource  $socket
+     * @return array{rows: array<int, array<string, string>>, done: array<string, string>}
+     */
+    private function readResponse($socket): array
+    {
+        $rows = [];
+        $done = [];
+
+        while (true) {
+            $sentence = $this->readSentence($socket);
+            if ($sentence === []) {
+                continue;
+            }
+
+            $type = $sentence[0];
+            $attrs = [];
+            for ($i = 1; $i < count($sentence); $i++) {
+                $word = $sentence[$i];
+                if (str_starts_with($word, '=')) {
+                    $pos = strpos($word, '=', 1);
+                    if ($pos !== false) {
+                        $attrs[substr($word, 1, $pos - 1)] = substr($word, $pos + 1);
+                    }
+                }
+            }
+
+            if ($type === '!re') {
+                $rows[] = $attrs;
+            } elseif ($type === '!trap' || $type === '!fatal') {
+                $msg = $attrs['message'] ?? 'Perintah ditolak oleh RouterOS.';
+                throw new RuntimeException("MikroTik API error: {$msg}");
+            } elseif ($type === '!done') {
+                $done = $attrs;
+                break;
+            }
+        }
+
+        return ['rows' => $rows, 'done' => $done];
+    }
+
+    /**
+     * @param  resource  $socket
+     * @return array<int, string>
+     */
+    private function readSentence($socket): array
+    {
+        $words = [];
+        while (true) {
+            $word = $this->readWord($socket);
+            if ($word === '') {
+                return $words;
+            }
+            $words[] = $word;
+        }
+    }
+
+    /**
+     * @param  resource  $socket
+     */
+    private function readWord($socket): string
+    {
+        $first = $this->readExact($socket, 1);
+        $byte = ord($first);
+
+        if (($byte & 0x80) === 0x00) {
+            $len = $byte;
+        } elseif (($byte & 0xC0) === 0x80) {
+            $len = (($byte & ~0xC0) << 8) + ord($this->readExact($socket, 1));
+        } elseif (($byte & 0xE0) === 0xC0) {
+            $b = $this->readExact($socket, 2);
+            $len = (($byte & ~0xE0) << 16) + (ord($b[0]) << 8) + ord($b[1]);
+        } elseif (($byte & 0xF0) === 0xE0) {
+            $b = $this->readExact($socket, 3);
+            $len = (($byte & ~0xF0) << 24) + (ord($b[0]) << 16) + (ord($b[1]) << 8) + ord($b[2]);
+        } elseif ($byte === 0xF0) {
+            $b = unpack('Nlen', $this->readExact($socket, 4));
+            $len = (int) $b['len'];
+        } else {
+            throw new RuntimeException('Header protokol API RouterOS tidak valid.');
+        }
+
+        return $len > 0 ? $this->readExact($socket, $len) : '';
+    }
+
+    /**
+     * @param  resource  $socket
+     */
+    private function readExact($socket, int $length): string
+    {
+        $data = '';
+        while (strlen($data) < $length) {
+            $chunk = fread($socket, $length - strlen($data));
+            if ($chunk === false || $chunk === '') {
+                $meta = stream_get_meta_data($socket);
+                if (! empty($meta['timed_out'])) {
+                    throw new RuntimeException('Koneksi ke MikroTik timeout saat membaca respons.');
+                }
+                throw new RuntimeException('Koneksi ke MikroTik terputus secara tidak terduga.');
+            }
+            $data .= $chunk;
+        }
+
+        return $data;
+    }
+
+    /**
+     * @return array{0: ?string, 1: int}
+     */
+    private function splitAddressPort(string $value): array
+    {
+        if ($value === '') {
+            return [null, 0];
+        }
+
+        $lastColon = strrpos($value, ':');
+        if ($lastColon !== false) {
+            $ip = trim(substr($value, 0, $lastColon), '[]');
+            $port = (int) substr($value, $lastColon + 1);
+            if (filter_var($ip, FILTER_VALIDATE_IP)) {
+                return [$ip, $port];
+            }
+        }
+
+        return filter_var($value, FILTER_VALIDATE_IP) ? [$value, 0] : [null, 0];
+    }
+
+    private function assertValidIp(string $ip): void
+    {
+        if (! filter_var($ip, FILTER_VALIDATE_IP)) {
+            throw new InvalidArgumentException("Alamat IP tidak valid: {$ip}");
+        }
+    }
+
+    private function assertSafeHostOrIp(string $target): void
+    {
+        if (filter_var($target, FILTER_VALIDATE_IP)) {
+            return;
+        }
+        if (! preg_match('/^[a-zA-Z0-9.-]{1,100}$/', $target)) {
+            throw new InvalidArgumentException("Target ping tidak valid: {$target}");
+        }
+    }
+
+    private function assertSafeRate(string $rate): void
+    {
+        if (! preg_match('/^\d{1,6}[kMG]?$/', $rate)) {
+            throw new InvalidArgumentException("Format batas bandwidth tidak valid: {$rate}");
+        }
+    }
+
+    private function sanitizeTag(string $value): string
+    {
+        $clean = preg_replace('/[^a-zA-Z0-9._-]/', '', $value) ?? '';
+        if ($clean === '') {
+            throw new InvalidArgumentException('Nama queue tidak valid.');
+        }
+
+        return substr($clean, 0, 100);
+    }
+
+    private function sanitizeComment(string $comment): string
+    {
+        return substr(preg_replace('/[\r\n\x00-\x1F]+/', ' ', trim($comment)) ?? '', 0, 180);
+    }
+
+    /**
+     * Convert raw RouterOS bps strings (e.g. "10000000") into compact MikroTik units ("10M").
+     */
+    private function normalizeQueueRate(?string $raw): ?string
+    {
+        if ($raw === null || $raw === '' || $raw === '0') {
+            return null;
+        }
+
+        if (! ctype_digit($raw)) {
+            return $raw;
+        }
+
+        $bps = (int) $raw;
+        if ($bps >= 1_000_000_000 && $bps % 1_000_000_000 === 0) {
+            return (int) ($bps / 1_000_000_000).'G';
+        }
+        if ($bps >= 1_000_000 && $bps % 1_000_000 === 0) {
+            return (int) ($bps / 1_000_000).'M';
+        }
+        if ($bps >= 1_000 && $bps % 1_000 === 0) {
+            return (int) ($bps / 1_000).'k';
+        }
+
+        return $raw;
+    }
+}

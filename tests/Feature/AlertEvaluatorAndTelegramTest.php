@@ -1,0 +1,96 @@
+<?php
+
+use App\Jobs\SendTelegramAlertJob;
+use App\Models\AlertEvent;
+use App\Models\AlertRule;
+use App\Models\NotificationSetting;
+use App\Models\Router;
+use App\Services\AlertEvaluatorService;
+use App\Services\TelegramNotifier;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+
+it('evaluates alert rules with cooldown and emits resolved event when back to normal', function () {
+    Queue::fake();
+
+    $router = Router::create([
+        'name' => 'Router Kantor',
+        'host' => '192.168.88.1',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'status' => 'online',
+        'cpu_load' => 92,
+        'is_active' => true,
+    ]);
+
+    AlertRule::create([
+        'router_id' => $router->id,
+        'name' => 'CPU Router Tinggi',
+        'metric_type' => AlertRule::METRIC_ROUTER_CPU,
+        'threshold_value' => 80,
+        'duration_minutes' => 1,
+        'cooldown_minutes' => 15,
+        'is_active' => true,
+    ]);
+
+    $evaluator = app(AlertEvaluatorService::class);
+
+    // 1st evaluation triggers alert and dispatches Telegram job.
+    $events1 = $evaluator->evaluate($router);
+    expect($events1)->toHaveCount(1);
+    expect($events1[0]->event_type)->toBe('triggered');
+    Queue::assertPushed(SendTelegramAlertJob::class, 1);
+
+    // 2nd immediate evaluation respects 15-minute cooldown -> no duplicate alert.
+    $events2 = $evaluator->evaluate($router->fresh());
+    expect($events2)->toHaveCount(0);
+    Queue::assertPushed(SendTelegramAlertJob::class, 1);
+
+    // CPU returns to normal -> emits resolved event (FR-16).
+    $router->update(['cpu_load' => 25]);
+    $events3 = $evaluator->evaluate($router->fresh());
+    expect($events3)->toHaveCount(1);
+    expect($events3[0]->event_type)->toBe('resolved');
+    Queue::assertPushed(SendTelegramAlertJob::class, 2);
+});
+
+it('sends Telegram alert via Bot API and records delivery status', function () {
+    Http::fake([
+        'api.telegram.org/*' => Http::response(['ok' => true, 'result' => ['message_id' => 101]], 200),
+    ]);
+
+    $router = Router::create([
+        'name' => 'Router Kantor',
+        'host' => '192.168.88.1',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'status' => 'offline',
+        'is_active' => true,
+    ]);
+
+    NotificationSetting::create([
+        'router_id' => $router->id,
+        'telegram_bot_token' => '123456:TEST-TOKEN',
+        'telegram_chat_id' => '-100999888',
+        'telegram_enabled' => true,
+    ]);
+
+    $event = AlertEvent::create([
+        'router_id' => $router->id,
+        'event_type' => 'triggered',
+        'severity' => 'critical',
+        'title' => 'Router Offline',
+        'message' => 'Router tidak merespons API.',
+        'current_value' => 'OFFLINE',
+        'telegram_status' => 'pending',
+        'created_at' => now(),
+    ]);
+
+    (new SendTelegramAlertJob($event->id))->handle(app(TelegramNotifier::class));
+
+    expect($event->fresh()->telegram_status)->toBe('sent');
+    expect($event->fresh()->telegram_attempts)->toBe(1);
+    Http::assertSent(fn ($req) => str_contains($req->url(), 'sendMessage') && str_contains($req['text'], 'Router Offline'));
+});

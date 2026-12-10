@@ -1,0 +1,723 @@
+<?php
+
+namespace App\Services;
+
+use App\Contracts\MikroTikClient;
+use App\Models\CategoryTrafficSample;
+use App\Models\Device;
+use App\Models\DeviceTrafficSample;
+use App\Models\DnsBypassEvent;
+use App\Models\DomainActivity;
+use App\Models\IspLinkCheck;
+use App\Models\Router;
+use App\Models\ServiceCategory;
+use App\Models\TrafficMetric;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+class PollingService
+{
+    public function __construct(
+        private readonly MikroTikClient $client,
+        private readonly BandwidthCalculator $calculator,
+        private readonly AlertEvaluatorService $alerts,
+        private readonly AuditLogger $audit,
+    ) {}
+
+    /**
+     * Poll a single router safely without overlap.
+     *
+     * @return array{ok: bool, skipped?: bool, error?: string}
+     */
+    public function pollRouter(Router $router): array
+    {
+        $lock = Cache::lock("netwatch:poll:{$router->id}", 55);
+        if (! $lock->get()) {
+            return ['ok' => false, 'skipped' => true, 'error' => 'Siklus polling sebelumnya masih berjalan.'];
+        }
+
+        try {
+            $now = now();
+
+            $resource = $this->client->fetchResource($router);
+            $interfaces = $this->client->fetchInterfaces($router);
+            // Sub-collectors fail gracefully so device discovery still works even if a RouterOS feature isn't configured yet.
+            $dhcpLeases = $this->safeFetch($router, 'dhcp_leases', fn () => $this->client->fetchDhcpLeases($router));
+            $arpEntries = $this->safeFetch($router, 'arp_entries', fn () => $this->client->fetchArpEntries($router));
+            $queues = $this->safeFetch($router, 'simple_queues', fn () => $this->client->fetchSimpleQueues($router));
+            $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
+            $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
+            $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
+
+            $router->update([
+                'status' => 'online',
+                'cpu_load' => $resource['cpu_load'],
+                'memory_used_mb' => $resource['memory_used_mb'],
+                'memory_total_mb' => $resource['memory_total_mb'],
+                'uptime' => $resource['uptime'],
+                'routeros_version' => $resource['version'],
+                'last_polled_at' => $now,
+                'last_error' => null,
+            ]);
+
+            $this->recordInterfaceMetrics($router, $interfaces, $now);
+            $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues, $connections, $now);
+            $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
+            $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues, $devicesByIp, $now);
+            // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
+            $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
+            $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
+            $this->syncDomainActivities($router, $connections, $dnsCache, $devicesByIp, $now);
+            $this->pollIspTargets($router, $now);
+
+            $this->alerts->evaluate($router->fresh());
+
+            return ['ok' => true];
+        } catch (Throwable $e) {
+            $router->update([
+                'status' => 'offline',
+                'last_error' => mb_substr($e->getMessage(), 0, 500),
+            ]);
+
+            $this->alerts->evaluate($router->fresh());
+
+            return ['ok' => false, 'error' => $e->getMessage()];
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @param  array<int, array{name: string, rx_bytes: int, tx_bytes: int, running: bool}>  $interfaces
+     */
+    private function recordInterfaceMetrics(Router $router, array $interfaces, Carbon $now): void
+    {
+        $monitored = $router->monitored_interfaces ?: [];
+        $wanInterfaces = $router->wanInterfaces();
+
+        foreach ($interfaces as $iface) {
+            if ($monitored !== [] && ! in_array($iface['name'], $monitored, true) && ! in_array($iface['name'], $wanInterfaces, true)) {
+                continue;
+            }
+
+            $previous = TrafficMetric::query()
+                ->where('router_id', $router->id)
+                ->where('interface_name', $iface['name'])
+                ->orderByDesc('recorded_at')
+                ->orderByDesc('id')
+                ->first();
+
+            $rxBps = 0;
+            $txBps = 0;
+
+            if ($previous) {
+                $elapsed = max(1, (int) $previous->recorded_at->diffInSeconds($now));
+                $rxDelta = $this->calculator->calculateDeltaBytes($previous->rx_bytes_counter, $iface['rx_bytes']);
+                $txDelta = $this->calculator->calculateDeltaBytes($previous->tx_bytes_counter, $iface['tx_bytes']);
+
+                // Counter reset (router reboot) returns null -> skip rate spike per FR-03.
+                if ($rxDelta !== null && $txDelta !== null) {
+                    $rxBps = $this->calculator->calculateBps($rxDelta, $elapsed);
+                    $txBps = $this->calculator->calculateBps($txDelta, $elapsed);
+                }
+            }
+
+            TrafficMetric::create([
+                'router_id' => $router->id,
+                'interface_name' => $iface['name'],
+                'rx_bytes_counter' => $iface['rx_bytes'],
+                'tx_bytes_counter' => $iface['tx_bytes'],
+                'rx_bps' => $rxBps,
+                'tx_bps' => $txBps,
+                'recorded_at' => $now,
+            ]);
+        }
+    }
+
+    /**
+     * @param  array<int, array{ip: string, mac: ?string, hostname: ?string, active: bool}>  $dhcpLeases
+     * @param  array<int, array{ip: string, mac: ?string, complete: bool}>  $arpEntries
+     * @param  array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>  $queues
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @return array<string, Device>
+     */
+    private function syncDevices(
+        Router $router,
+        array $dhcpLeases,
+        array $arpEntries,
+        array $queues,
+        array $connections,
+        Carbon $now,
+    ): array {
+        $merged = [];
+
+        foreach ($dhcpLeases as $lease) {
+            $merged[$lease['ip']] = [
+                'mac' => $lease['mac'],
+                'hostname' => $lease['hostname'],
+                'online' => $lease['active'],
+            ];
+        }
+
+        foreach ($arpEntries as $arp) {
+            $ip = $arp['ip'];
+            $merged[$ip] = [
+                'mac' => $merged[$ip]['mac'] ?? $arp['mac'],
+                'hostname' => $merged[$ip]['hostname'] ?? null,
+                'online' => ($merged[$ip]['online'] ?? false) || $arp['complete'],
+            ];
+        }
+
+        // Routed/core MikroTik routers often have clients behind L3 switches (no DHCP/ARP on core).
+        // Discover host Simple Queues (/32) and active private LAN src_ips so all active office clients appear.
+        foreach ($queues as $queue) {
+            $ip = $queue['target_ip'];
+            $merged[$ip] = [
+                'mac' => $merged[$ip]['mac'] ?? null,
+                'hostname' => $merged[$ip]['hostname'] ?? $queue['name'],
+                'online' => ($merged[$ip]['online'] ?? false) || ($queue['rx_bytes'] > 0 || $queue['tx_bytes'] > 0),
+            ];
+        }
+
+        foreach ($connections as $conn) {
+            $ip = $conn['src_ip'];
+            if (! $this->isPrivateLanIp($ip)) {
+                continue;
+            }
+            $merged[$ip] = [
+                'mac' => $merged[$ip]['mac'] ?? null,
+                'hostname' => $merged[$ip]['hostname'] ?? null,
+                'online' => true,
+            ];
+        }
+
+        $existingDevices = Device::where('router_id', $router->id)->get()->keyBy('ip_address');
+        $onlineIps = [];
+        $devicesByIp = [];
+
+        foreach ($merged as $ip => $info) {
+            if ($info['online']) {
+                $onlineIps[] = $ip;
+            }
+
+            /** @var Device|null $existing */
+            $existing = $existingDevices->get($ip);
+            $attrs = [
+                'is_online' => $info['online'],
+            ];
+            if ($info['mac']) {
+                $attrs['mac_address'] = $info['mac'];
+            }
+            if ($info['hostname'] && (! $existing || blank($existing->hostname))) {
+                $attrs['hostname'] = $info['hostname'];
+            }
+            if ($info['online']) {
+                $attrs['last_seen_at'] = $now;
+            }
+
+            $device = $existing
+                ? tap($existing)->update($attrs)
+                : Device::create($attrs + [
+                    'router_id' => $router->id,
+                    'ip_address' => $ip,
+                    'mac_address' => $info['mac'],
+                    'hostname' => $info['hostname'],
+                    'last_seen_at' => $info['online'] ? $now : null,
+                ]);
+
+            $devicesByIp[$ip] = $device;
+        }
+
+        // Mark previously online devices that disappeared from DHCP/ARP/Queues/Connections as offline.
+        Device::query()
+            ->where('router_id', $router->id)
+            ->where('is_online', true)
+            ->when($onlineIps !== [], fn ($q) => $q->whereNotIn('ip_address', $onlineIps))
+            ->update([
+                'is_online' => false,
+                'current_rx_bps' => 0,
+                'current_tx_bps' => 0,
+            ]);
+
+        return $devicesByIp;
+    }
+
+    /**
+     * Estimate live bandwidth from active firewall connections for devices that have no Simple Queue counter.
+     *
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>  $queues
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function recordActiveConnectionBandwidthFallback(
+        Router $router,
+        array $connections,
+        array $queues,
+        array $devicesByIp,
+        Carbon $now,
+    ): void {
+        $queuedIps = array_fill_keys(array_column($queues, 'target_ip'), true);
+        $interval = max(1, $router->polling_interval_seconds);
+        $totalsByIp = [];
+
+        foreach ($connections as $conn) {
+            $ip = $conn['src_ip'];
+            if (isset($queuedIps[$ip]) || ! isset($devicesByIp[$ip])) {
+                continue;
+            }
+            $totalsByIp[$ip] = [
+                'rx' => ($totalsByIp[$ip]['rx'] ?? 0) + $conn['rx_bytes'],
+                'tx' => ($totalsByIp[$ip]['tx'] ?? 0) + $conn['tx_bytes'],
+            ];
+        }
+
+        foreach ($totalsByIp as $ip => $totals) {
+            $device = $devicesByIp[$ip];
+            $rxDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_rx_bytes ?? 0), $totals['rx']) ?? $totals['rx'];
+            $txDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_tx_bytes ?? 0), $totals['tx']) ?? $totals['tx'];
+            $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
+            $txBps = $this->calculator->calculateBps($txDelta, $interval);
+
+            $device->update([
+                'last_rx_bytes' => $totals['rx'],
+                'last_tx_bytes' => $totals['tx'],
+                'current_rx_bps' => $rxBps,
+                'current_tx_bps' => $txBps,
+                'last_seen_at' => $now,
+            ]);
+
+            if ($rxDelta > 0 || $txDelta > 0) {
+                DeviceTrafficSample::create([
+                    'router_id' => $router->id,
+                    'device_id' => $device->id,
+                    'rx_bytes_delta' => $rxDelta,
+                    'tx_bytes_delta' => $txDelta,
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'recorded_at' => $now,
+                ]);
+            }
+        }
+    }
+
+    private function isPrivateLanIp(string $ip): bool
+    {
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            return false;
+        }
+
+        // Exclude unspecified (0.0.0.0), network (.0), and broadcast (.255) addresses.
+        $lastOctet = (int) substr($ip, strrpos($ip, '.') + 1);
+        if ($ip === '0.0.0.0' || $lastOctet === 0 || $lastOctet === 255) {
+            return false;
+        }
+
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+    }
+
+    /**
+     * @param  array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>  $queues
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function recordDeviceQueueMetrics(Router $router, array $queues, array &$devicesByIp, Carbon $now): void
+    {
+        $interval = max(1, $router->polling_interval_seconds);
+
+        foreach ($queues as $queue) {
+            $ip = $queue['target_ip'];
+            $device = $devicesByIp[$ip] ?? Device::firstOrCreate(
+                ['router_id' => $router->id, 'ip_address' => $ip],
+                ['is_online' => true, 'last_seen_at' => $now]
+            );
+            $devicesByIp[$ip] = $device;
+
+            $prevRx = (int) ($device->last_rx_bytes ?? 0);
+            $prevTx = (int) ($device->last_tx_bytes ?? 0);
+            $hasBaseline = $prevRx > 0 || $prevTx > 0;
+
+            // Treat first reading of a queue as counter baseline so weeks of router uptime do not create a false Gbps spike.
+            $rxDelta = $hasBaseline ? $this->calculator->calculateDeltaBytes($prevRx, $queue['rx_bytes']) : 0;
+            $txDelta = $hasBaseline ? $this->calculator->calculateDeltaBytes($prevTx, $queue['tx_bytes']) : 0;
+
+            $rxBps = $rxDelta !== null ? $this->calculator->calculateBps($rxDelta, $interval) : 0;
+            $txBps = $txDelta !== null ? $this->calculator->calculateBps($txDelta, $interval) : 0;
+
+            $device->update([
+                'queue_name' => $queue['name'],
+                'bandwidth_limit_up' => $queue['max_limit_up'],
+                'bandwidth_limit_down' => $queue['max_limit_down'],
+                'last_rx_bytes' => $queue['rx_bytes'],
+                'last_tx_bytes' => $queue['tx_bytes'],
+                'current_rx_bps' => $rxBps,
+                'current_tx_bps' => $txBps,
+                'last_seen_at' => $now,
+            ]);
+
+            if (($rxDelta ?? 0) > 0 || ($txDelta ?? 0) > 0) {
+                DeviceTrafficSample::create([
+                    'router_id' => $router->id,
+                    'device_id' => $device->id,
+                    'rx_bytes_delta' => $rxDelta ?? 0,
+                    'tx_bytes_delta' => $txDelta ?? 0,
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'recorded_at' => $now,
+                ]);
+            }
+        }
+    }
+
+    /**
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<string, string>  $dnsCache
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function syncDomainActivities(
+        Router $router,
+        array $connections,
+        array $dnsCache,
+        array $devicesByIp,
+        Carbon $now,
+    ): void {
+        $categories = ServiceCategory::query()->where('is_active', true)->get();
+        $largeDownloadCategory = $categories->firstWhere('slug', 'download-besar');
+        $largeBytesThreshold = (int) config('netwatch.large_download_bytes_threshold', 50 * 1024 * 1024);
+        $interval = max(1, $router->polling_interval_seconds);
+
+        // Group active connections by [device_id, domain] to aggregate per user + domain (FR-09).
+        $grouped = [];
+        foreach ($connections as $conn) {
+            $device = $devicesByIp[$conn['src_ip']] ?? null;
+            if (! $device) {
+                continue;
+            }
+
+            $domain = $conn['tls_host'] ?: ($dnsCache[$conn['dst_ip']] ?? null);
+            $unmonitored = false;
+
+            if ($domain === null) {
+                if (! $device->dns_bypass_suspected) {
+                    continue;
+                }
+                $domain = '(domain tidak terpantau)';
+                $unmonitored = true;
+            }
+
+            // Record only domain host, never URL path/query (FR-09 privacy).
+            $domain = strtolower(trim(explode('/', $domain)[0]));
+            $key = "{$device->id}|{$domain}";
+
+            if (! isset($grouped[$key])) {
+                $grouped[$key] = [
+                    'device' => $device,
+                    'domain' => $domain,
+                    'unmonitored' => $unmonitored,
+                    'rx_bytes' => 0,
+                    'tx_bytes' => 0,
+                ];
+            }
+            $grouped[$key]['rx_bytes'] += $conn['rx_bytes'];
+            $grouped[$key]['tx_bytes'] += $conn['tx_bytes'];
+        }
+
+        // Preload active sessions in a single query to avoid N+1 lookups per domain.
+        $activeSessions = DomainActivity::query()
+            ->where('router_id', $router->id)
+            ->where('status', 'active')
+            ->get()
+            ->keyBy(fn (DomainActivity $a) => "{$a->device_id}|{$a->domain}");
+
+        foreach ($grouped as $key => $item) {
+            /** @var Device $device */
+            $device = $item['device'];
+            $domain = $item['domain'];
+
+            /** @var DomainActivity|null $session */
+            $session = $activeSessions->get($key);
+
+            $rxDelta = $session ? ($this->calculator->calculateDeltaBytes($session->rx_bytes, $item['rx_bytes']) ?? 0) : $item['rx_bytes'];
+            $txDelta = $session ? ($this->calculator->calculateDeltaBytes($session->tx_bytes, $item['tx_bytes']) ?? 0) : $item['tx_bytes'];
+            $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
+            $txBps = $this->calculator->calculateBps($txDelta, $interval);
+
+            // Detect "download besar" by connection size/rate rather than domain name alone (FR-08).
+            $totalBytes = max($item['rx_bytes'] + $item['tx_bytes'], $session ? ($session->rx_bytes + $session->tx_bytes) : 0);
+            $category = ($largeDownloadCategory && ($totalBytes >= $largeBytesThreshold || $rxBps >= 20_000_000))
+                ? $largeDownloadCategory
+                : $this->calculator->matchDomainCategory($domain, $categories);
+
+            if ($session) {
+                $session->update([
+                    'service_category_id' => $category?->id,
+                    'rx_bytes' => max($session->rx_bytes, $item['rx_bytes']),
+                    'tx_bytes' => max($session->tx_bytes, $item['tx_bytes']),
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'last_seen_at' => $now,
+                ]);
+            } else {
+                DomainActivity::create([
+                    'router_id' => $router->id,
+                    'device_id' => $device->id,
+                    'service_category_id' => $category?->id,
+                    'domain' => $domain,
+                    'is_cdn_estimate' => ! $item['unmonitored'] && $this->calculator->isCdnDomain($domain),
+                    'is_dns_unmonitored' => $item['unmonitored'],
+                    'rx_bytes' => $item['rx_bytes'],
+                    'tx_bytes' => $item['tx_bytes'],
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'started_at' => $now,
+                    'last_seen_at' => $now,
+                    'status' => 'active',
+                ]);
+            }
+
+            if ($category && ($rxDelta > 0 || $txDelta > 0)) {
+                CategoryTrafficSample::create([
+                    'router_id' => $router->id,
+                    'service_category_id' => $category->id,
+                    'device_id' => $device->id,
+                    'rx_bytes_delta' => $rxDelta,
+                    'tx_bytes_delta' => $txDelta,
+                    'recorded_at' => $now,
+                ]);
+            }
+        }
+
+        // End sessions not seen for more than N minutes (default 5 min per FR-09).
+        $cutoff = $now->copy()->subMinutes(max(1, $router->session_timeout_minutes));
+        $staleSessions = DomainActivity::query()
+            ->where('router_id', $router->id)
+            ->where('status', 'active')
+            ->where('last_seen_at', '<', $cutoff)
+            ->get();
+
+        foreach ($staleSessions as $stale) {
+            $stale->update([
+                'status' => 'ended',
+                'ended_at' => $stale->last_seen_at,
+                'rx_bps' => 0,
+                'tx_bps' => 0,
+            ]);
+        }
+    }
+
+    /**
+     * @param  array<int, array{comment: string, bytes: int, packets: int, src_ip: ?string, dst_address: ?string}>  $counters
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function processFirewallCounters(
+        Router $router,
+        array $counters,
+        array $devicesByIp,
+        Carbon $now,
+    ): void {
+        $categoriesByComment = ServiceCategory::query()
+            ->whereNotNull('firewall_rule_comment')
+            ->get()
+            ->keyBy('firewall_rule_comment');
+
+        foreach ($counters as $counter) {
+            $comment = $counter['comment'];
+
+            // DNS Bypass detection (FR-10)
+            $bypassType = match (true) {
+                str_contains($comment, 'bypass-dot') => DnsBypassEvent::TYPE_DOT,
+                str_contains($comment, 'bypass-doh') => DnsBypassEvent::TYPE_DOH,
+                str_contains($comment, 'bypass-public-dns') => DnsBypassEvent::TYPE_PUBLIC_DNS,
+                default => null,
+            };
+
+            if ($bypassType !== null && $counter['packets'] > 0 && $counter['src_ip']) {
+                $device = $devicesByIp[$counter['src_ip']] ?? Device::where('router_id', $router->id)
+                    ->where('ip_address', $counter['src_ip'])
+                    ->first();
+
+                $this->recordDnsBypass(
+                    $router,
+                    $device,
+                    $counter['src_ip'],
+                    $bypassType,
+                    $counter['dst_address'],
+                    $counter['packets'],
+                    $now,
+                );
+
+                continue;
+            }
+
+            // Firewall counter per category (FR-08) — ignore catch-all rules without a matcher (dst-address-list/tls-host/dst-port).
+            $category = $categoriesByComment->get($comment);
+            if ($category && $counter['bytes'] > 0 && ($counter['has_matcher'] ?? true)) {
+                $cacheKey = "netwatch:fw_counter:{$router->id}:{$comment}";
+                $prevBytes = (int) Cache::get($cacheKey, 0);
+                Cache::put($cacheKey, $counter['bytes'], now()->addDay());
+
+                $delta = $prevBytes > 0 ? $this->calculator->calculateDeltaBytes($prevBytes, $counter['bytes']) : null;
+                if ($delta !== null && $delta > 0) {
+                    CategoryTrafficSample::create([
+                        'router_id' => $router->id,
+                        'service_category_id' => $category->id,
+                        'device_id' => null,
+                        'rx_bytes_delta' => $delta,
+                        'tx_bytes_delta' => 0,
+                        'recorded_at' => $now,
+                    ]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Detect per-device DNS bypass directly from active connection destinations (Port 53/853/known DoH).
+     *
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function detectConnectionDnsBypass(
+        Router $router,
+        array $connections,
+        array $devicesByIp,
+        Carbon $now,
+    ): void {
+        $knownDohIps = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112'];
+
+        foreach ($connections as $conn) {
+            // Skip router's own upstream DNS queries and non-LAN source IPs.
+            if ($conn['src_ip'] === $router->host || ! $this->isPrivateLanIp($conn['src_ip'])) {
+                continue;
+            }
+
+            $bypassType = match (true) {
+                $conn['dst_port'] === 853 => DnsBypassEvent::TYPE_DOT,
+                $conn['dst_port'] === 53 && $conn['dst_ip'] !== $router->host => DnsBypassEvent::TYPE_PUBLIC_DNS,
+                $conn['dst_port'] === 443 && in_array($conn['dst_ip'], $knownDohIps, true) => DnsBypassEvent::TYPE_DOH,
+                default => null,
+            };
+
+            if ($bypassType === null) {
+                continue;
+            }
+
+            $device = $devicesByIp[$conn['src_ip']] ?? null;
+            $this->recordDnsBypass(
+                $router,
+                $device,
+                $conn['src_ip'],
+                $bypassType,
+                "{$conn['dst_ip']}:{$conn['dst_port']}",
+                1,
+                $now,
+                increment: true,
+            );
+        }
+    }
+
+    private function recordDnsBypass(
+        Router $router,
+        ?Device $device,
+        string $sourceIp,
+        string $bypassType,
+        ?string $targetInfo,
+        int $hits,
+        Carbon $now,
+        bool $increment = false,
+    ): void {
+        $existing = DnsBypassEvent::query()
+            ->where('router_id', $router->id)
+            ->where('source_ip', $sourceIp)
+            ->where('bypass_type', $bypassType)
+            ->first();
+
+        if ($existing) {
+            $newCount = $increment ? ($existing->hit_count + $hits) : max($existing->hit_count, $hits);
+            if ($newCount > $existing->hit_count) {
+                $existing->update([
+                    'hit_count' => $newCount,
+                    'last_detected_at' => $now,
+                ]);
+            }
+        } else {
+            DnsBypassEvent::create([
+                'router_id' => $router->id,
+                'device_id' => $device?->id,
+                'source_ip' => $sourceIp,
+                'bypass_type' => $bypassType,
+                'target_info' => $targetInfo,
+                'hit_count' => $hits,
+                'first_detected_at' => $now,
+                'last_detected_at' => $now,
+            ]);
+
+            $this->audit->record(
+                actor: null,
+                action: 'detect_dns_bypass',
+                targetType: 'device',
+                targetLabel: $device ? "{$device->displayName()} [{$sourceIp}]" : $sourceIp,
+                afterState: ['bypass_type' => $bypassType, 'target' => $targetInfo],
+                notes: 'Terdeteksi perangkat menghindari DNS router (informasional, tidak diblokir otomatis).'
+            );
+        }
+
+        if ($device && ! $device->dns_bypass_suspected) {
+            $device->update(['dns_bypass_suspected' => true]);
+        }
+    }
+
+    /**
+     * @template T of array
+     *
+     * @param  callable(): T  $fetcher
+     * @return array<mixed>
+     */
+    private function safeFetch(Router $router, string $label, callable $fetcher): array
+    {
+        try {
+            return $fetcher();
+        } catch (Throwable $e) {
+            Log::warning("NetWatch polling sub-collector [{$label}] gagal untuk router {$router->name}: {$e->getMessage()}");
+
+            return [];
+        }
+    }
+
+    private function pollIspTargets(Router $router, Carbon $now): void
+    {
+        $targets = $router->isp_ping_targets ?: ['8.8.8.8'];
+        $requiredFailures = max(1, (int) config('netwatch.isp_down_consecutive_failures', 3));
+
+        foreach ($targets as $target) {
+            try {
+                $ping = $this->client->pingHost($router, (string) $target, 4);
+            } catch (Throwable $e) {
+                Log::warning("NetWatch ping target [{$target}] gagal di router {$router->name}: {$e->getMessage()}");
+
+                continue;
+            }
+
+            $previous = IspLinkCheck::query()
+                ->where('router_id', $router->id)
+                ->where('target', $target)
+                ->orderByDesc('checked_at')
+                ->orderByDesc('id')
+                ->first();
+
+            $failures = $ping['reachable'] ? 0 : (($previous?->consecutive_failures ?? 0) + 1);
+            // Only declare DOWN after N consecutive failures per FR-18.
+            $status = $failures >= $requiredFailures ? 'down' : 'up';
+
+            IspLinkCheck::create([
+                'router_id' => $router->id,
+                'target' => (string) $target,
+                'status' => $status,
+                'latency_ms' => $ping['latency_ms'],
+                'packet_loss_percent' => $ping['packet_loss_percent'],
+                'consecutive_failures' => $failures,
+                'checked_at' => $now,
+            ]);
+        }
+    }
+}

@@ -1,0 +1,614 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { Head, Link, router as inertiaRouter, usePage } from '@inertiajs/vue3';
+import AppLayout from '@/Layouts/AppLayout.vue';
+import TrafficChart from '@/Components/TrafficChart.vue';
+import DeviceControlModals from '@/Components/DeviceControlModals.vue';
+import InfoTooltip from '@/Components/InfoTooltip.vue';
+import { useUiStore } from '@/stores/ui';
+import {
+    Activity,
+    AlertTriangle,
+    ArrowDown,
+    ArrowRight,
+    ArrowUp,
+    Ban,
+    CheckCircle2,
+    Cpu,
+    Eye,
+    Gauge,
+    Laptop,
+    Pause,
+    Play,
+    RefreshCw,
+    Router as RouterIcon,
+    ShieldAlert,
+} from 'lucide-vue-next';
+
+const props = defineProps({
+    initialData: { type: Object, default: null },
+    selectedRange: { type: String, default: 'live' },
+    selectedInterface: { type: String, default: null },
+});
+
+const page = usePage();
+const ui = useUiStore();
+const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
+
+const data = ref(props.initialData);
+const activeRange = ref(props.selectedRange);
+const activeInterface = ref(props.selectedInterface || props.initialData?.active_interface);
+const refreshing = ref(false);
+const modalMode = ref(null);
+const modalDevice = ref(null);
+let timerId = null;
+
+watch(
+    () => props.initialData,
+    (next) => {
+        data.value = next;
+        activeInterface.value = next?.active_interface || null;
+    }
+);
+
+function focusRouter(selection) {
+    inertiaRouter.post('/routers/switch', { selection: String(selection) }, { preserveScroll: true });
+}
+
+const ranges = [
+    { id: 'live', label: 'Live (30 mnt)' },
+    { id: '1h', label: '1 Jam' },
+    { id: '24h', label: '24 Jam' },
+    { id: '7d', label: '7 Hari' },
+    { id: '30d', label: '30 Hari' },
+];
+
+async function fetchMetrics() {
+    refreshing.value = true;
+    try {
+        const params = new URLSearchParams({
+            range: activeRange.value,
+            interface: activeInterface.value || '',
+        });
+        const res = await fetch(`/api/dashboard/metrics?${params.toString()}`, {
+            headers: { Accept: 'application/json' },
+        });
+        if (res.ok) {
+            const json = await res.json();
+            if (json.data) {
+                data.value = json.data;
+            }
+        }
+    } catch {
+        // Keep last visible data on transient network errors (NFR Keandalan).
+    } finally {
+        refreshing.value = false;
+    }
+}
+
+function restartTimer() {
+    if (timerId) clearInterval(timerId);
+    if (ui.autoRefreshEnabled) {
+        timerId = setInterval(fetchMetrics, ui.refreshIntervalSeconds * 1000);
+    }
+}
+
+function changeRange(r) {
+    activeRange.value = r;
+    fetchMetrics();
+}
+
+function changeInterface(e) {
+    activeInterface.value = e.target.value;
+    fetchMetrics();
+}
+
+function openControl(mode, userRow) {
+    modalMode.value = mode;
+    modalDevice.value = userRow;
+}
+
+onMounted(restartTimer);
+watch(() => [ui.autoRefreshEnabled, ui.refreshIntervalSeconds], restartTimer);
+onBeforeUnmount(() => timerId && clearInterval(timerId));
+
+const statusClasses = computed(() => {
+    const s = data.value?.health?.status;
+    if (s === 'kritis') {
+        return 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-100';
+    }
+    if (s === 'waspada') {
+        return 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100';
+    }
+    return 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-100';
+});
+</script>
+
+<template>
+    <Head title="Dashboard" />
+    <AppLayout>
+        <template #header>
+            <div class="flex flex-wrap items-center gap-3">
+                <h1 class="text-lg font-bold tracking-tight">Dashboard Ringkasan Jaringan</h1>
+                <span v-if="data?.router?.last_polled_at" class="text-xs text-slate-500 dark:text-slate-400">
+                    Pembaruan terakhir: {{ data.router.last_polled_at }}
+                </span>
+            </div>
+        </template>
+
+        <div v-if="!data" class="rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
+            <p class="text-sm text-slate-600 dark:text-slate-300">Belum ada router MikroTik aktif yang dikonfigurasi.</p>
+            <Link
+                v-if="isAdmin"
+                href="/settings/router"
+                class="mt-4 inline-flex rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+                Atur Koneksi Router
+            </Link>
+        </div>
+
+        <div v-else class="space-y-6">
+            <!-- Status Banner + Auto Refresh Controls -->
+            <div :class="['flex flex-col justify-between gap-4 rounded-xl border p-4 sm:flex-row sm:items-center', statusClasses]">
+                <div class="flex items-start gap-3">
+                    <CheckCircle2 v-if="data.health.status === 'normal'" class="mt-0.5 h-5 w-5 shrink-0" />
+                    <AlertTriangle v-else class="mt-0.5 h-5 w-5 shrink-0" />
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <span class="text-xs font-bold tracking-wider uppercase">
+                                Status: {{ data.health.status }}
+                            </span>
+                            <span class="text-xs opacity-75">• {{ data.router.name }} ({{ data.router.host }})</span>
+                        </div>
+                        <p class="mt-0.5 text-sm font-medium">{{ data.health.headline }}</p>
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <select
+                        :value="ui.refreshIntervalSeconds"
+                        class="rounded-lg border border-current/20 bg-white/80 px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:bg-slate-900/80 dark:text-slate-200"
+                        aria-label="Interval pembaruan otomatis"
+                        @change="ui.setRefreshInterval(Number($event.target.value))"
+                    >
+                        <option :value="10">Tiap 10 detik</option>
+                        <option :value="15">Tiap 15 detik</option>
+                        <option :value="30">Tiap 30 detik</option>
+                    </select>
+                    <button
+                        type="button"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-current/20 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:bg-slate-900/80 dark:text-slate-200"
+                        @click="ui.autoRefreshEnabled = !ui.autoRefreshEnabled"
+                    >
+                        <Pause v-if="ui.autoRefreshEnabled" class="h-3.5 w-3.5" />
+                        <Play v-else class="h-3.5 w-3.5" />
+                        <span>{{ ui.autoRefreshEnabled ? 'Auto' : 'Dijeda' }}</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-current/20 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-white dark:bg-slate-900/80 dark:text-slate-200"
+                        @click="fetchMetrics"
+                    >
+                        <RefreshCw :class="['h-3.5 w-3.5', refreshing && 'animate-spin']" />
+                        <span>Segarkan</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Simultaneous Multi-MikroTik Overview Grid -->
+            <div v-if="data.is_multi_mode && data.routers_overview?.length > 1" class="space-y-3">
+                <div class="flex items-center justify-between">
+                    <div>
+                        <h2 class="flex items-center gap-2 text-base font-semibold">
+                            <RouterIcon class="h-4 w-4 text-blue-600" />
+                            <span>Pantauan Semua MikroTik Bersamaan ({{ data.routers_overview.length }} Router)</span>
+                        </h2>
+                        <p class="text-xs text-slate-500 dark:text-slate-400">
+                            Klik <strong>Fokus Router</strong> pada salah satu kartu atau gunakan pemilih di kanan atas untuk melihat detail khusus 1 MikroTik.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    <div
+                        v-for="r in data.routers_overview"
+                        :key="r.id"
+                        class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-2xs transition-colors hover:border-blue-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-700"
+                    >
+                        <div>
+                            <div class="flex items-start justify-between gap-2">
+                                <div class="min-w-0">
+                                    <div class="truncate text-sm font-bold">{{ r.name }}</div>
+                                    <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                        {{ r.host }} • {{ r.routeros_version }}
+                                    </div>
+                                </div>
+                                <span
+                                    :class="[
+                                        'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase',
+                                        r.status !== 'online' || r.health_status === 'kritis'
+                                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                            : r.health_status === 'waspada'
+                                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
+                                    ]"
+                                >
+                                    {{ r.status === 'online' ? r.health_status : 'Offline' }}
+                                </span>
+                            </div>
+
+                            <div class="mt-3 grid grid-cols-2 gap-2.5 rounded-lg bg-slate-50 p-2.5 text-xs dark:bg-slate-800/60">
+                                <div>
+                                    <div class="text-[11px] text-slate-500">Traffic WAN ({{ r.wan_utilization_percent }}%)</div>
+                                    <div class="mt-0.5 font-semibold text-blue-600 dark:text-blue-400">↓ {{ r.wan_rx_formatted }}</div>
+                                    <div class="text-[11px] text-emerald-600 dark:text-emerald-400">↑ {{ r.wan_tx_formatted }}</div>
+                                </div>
+                                <div>
+                                    <div class="text-[11px] text-slate-500">CPU / RAM &amp; ISP</div>
+                                    <div class="mt-0.5 font-semibold">CPU {{ r.cpu_load }}% • RAM {{ r.memory_percent }}%</div>
+                                    <div class="text-[11px]">
+                                        ISP:
+                                        <span :class="r.isp_status === 'up' ? 'font-semibold text-emerald-600 dark:text-emerald-400' : 'font-semibold text-rose-600'">
+                                            {{ r.isp_status.toUpperCase() }}
+                                        </span>
+                                        <span v-if="r.isp_latency_ms !== null" class="text-slate-500"> ({{ r.isp_latency_ms }} ms)</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                                <div
+                                    :class="[
+                                        'h-full rounded-full',
+                                        r.wan_utilization_percent >= 85 ? 'bg-rose-500' : r.wan_utilization_percent >= 65 ? 'bg-amber-500' : 'bg-blue-600',
+                                    ]"
+                                    :style="{ width: `${Math.min(100, r.wan_utilization_percent)}%` }"
+                                />
+                            </div>
+                        </div>
+
+                        <div class="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800">
+                            <span class="text-slate-500 dark:text-slate-400">
+                                <strong class="text-slate-800 dark:text-slate-200">{{ r.devices_online }}</strong>/{{ r.devices_total }} perangkat online
+                            </span>
+                            <button
+                                type="button"
+                                class="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                                @click="focusRouter(r.id)"
+                            >
+                                <span>Fokus Router</span>
+                                <ArrowRight class="h-3.5 w-3.5" />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- KPI Cards -->
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <!-- Traffic WAN -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <span class="flex items-center gap-1">
+                            Traffic WAN ({{ data.router.wan_interface }})
+                            <InfoTooltip text="Kecepatan lalu lintas internet masuk (Download) dan keluar (Upload) pada port ISP utama." />
+                        </span>
+                        <span
+                            :class="[
+                                'rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                                data.wan.utilization_percent >= 85
+                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                    : data.wan.utilization_percent >= 65
+                                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300'
+                                      : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
+                            ]"
+                        >
+                            {{ data.wan.utilization_percent }}%
+                        </span>
+                    </div>
+                    <div class="mt-3 flex items-baseline gap-4">
+                        <div class="flex items-center gap-1 text-xl font-bold text-blue-600 dark:text-blue-400">
+                            <ArrowDown class="h-4 w-4" />
+                            <span>{{ data.wan.rx_formatted }}</span>
+                        </div>
+                        <div class="flex items-center gap-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                            <ArrowUp class="h-3.5 w-3.5" />
+                            <span>{{ data.wan.tx_formatted }}</span>
+                        </div>
+                    </div>
+                    <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div
+                            :class="[
+                                'h-full rounded-full transition-all',
+                                data.wan.utilization_percent >= 85 ? 'bg-rose-500' : data.wan.utilization_percent >= 65 ? 'bg-amber-500' : 'bg-blue-600',
+                            ]"
+                            :style="{ width: `${Math.min(100, data.wan.utilization_percent)}%` }"
+                        />
+                    </div>
+                    <p class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">Kapasitas paket: {{ data.router.wan_capacity_mbps }} Mbps</p>
+                </div>
+
+                <!-- CPU & RAM Router -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <span class="flex items-center gap-1">
+                            Kesehatan Router
+                            <InfoTooltip text="Beban prosesor (CPU) dan memori MikroTik. Jika CPU > 80%, koneksi bisa melambat meski bandwidth belum penuh." />
+                        </span>
+                        <Cpu class="h-4 w-4 text-slate-400" />
+                    </div>
+                    <div class="mt-3 flex items-baseline gap-4">
+                        <div>
+                            <span class="text-xl font-bold">{{ data.router.cpu_load }}%</span>
+                            <span class="ml-1 text-xs text-slate-500">CPU</span>
+                        </div>
+                        <div>
+                            <span class="text-lg font-semibold text-slate-700 dark:text-slate-300">{{ data.router.memory_percent }}%</span>
+                            <span class="ml-1 text-xs text-slate-500">RAM</span>
+                        </div>
+                    </div>
+                    <p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                        Uptime: <strong class="text-slate-700 dark:text-slate-200">{{ data.router.uptime }}</strong>
+                    </p>
+                    <p class="text-[11px] text-slate-400">
+                        {{ data.router.memory_used_mb }} / {{ data.router.memory_total_mb }} MB • {{ data.router.routeros_version }}
+                    </p>
+                </div>
+
+                <!-- Status Link ISP -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <span class="flex items-center gap-1">
+                            Status Link ISP
+                            <InfoTooltip text="Hasil uji ping berkala dari MikroTik ke server internet. Dianggap putus bila gagal beberapa kali berturut-turut." />
+                        </span>
+                        <Activity class="h-4 w-4 text-slate-400" />
+                    </div>
+                    <div class="mt-3 flex items-center gap-2.5">
+                        <span
+                            :class="[
+                                'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold uppercase',
+                                data.isp.status === 'up'
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                    : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                            ]"
+                        >
+                            <span :class="['h-2 w-2 rounded-full', data.isp.status === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
+                            {{ data.isp.status === 'up' ? 'Terhubung (UP)' : 'Putus (DOWN)' }}
+                        </span>
+                        <span v-if="data.isp.latency_ms !== null" class="text-sm font-semibold">
+                            {{ data.isp.latency_ms }} ms
+                        </span>
+                    </div>
+                    <div class="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                        <span>{{ data.isp.targets.length }} target dipantau</span>
+                        <Link href="/isp" class="font-medium text-blue-600 hover:underline dark:text-blue-400">Riwayat →</Link>
+                    </div>
+                </div>
+
+                <!-- Perangkat Aktif -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <span>Perangkat Terhubung</span>
+                        <Laptop class="h-4 w-4 text-slate-400" />
+                    </div>
+                    <div class="mt-3 flex items-baseline gap-2">
+                        <span class="text-2xl font-bold">{{ data.devices.online }}</span>
+                        <span class="text-xs text-slate-500">aktif dari {{ data.devices.total }} tercatat</span>
+                    </div>
+                    <div class="mt-3 flex flex-wrap gap-2 text-[11px]">
+                        <span class="rounded bg-rose-50 px-2 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+                            {{ data.devices.blocked }} diblokir
+                        </span>
+                        <Link
+                            v-if="data.devices.dns_bypass_24h > 0"
+                            href="/bandwidth?tab=bypass"
+                            class="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-medium text-amber-800 hover:underline dark:bg-amber-950/60 dark:text-amber-300"
+                        >
+                            <ShieldAlert class="h-3 w-3" />
+                            {{ data.devices.dns_bypass_24h }} bypass DNS
+                        </Link>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Grafik Traffic Interface (FR-05) -->
+            <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <div class="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                    <div>
+                        <h2 class="text-base font-semibold">Grafik Traffic Interface</h2>
+                        <p class="text-xs text-slate-500 dark:text-slate-400">
+                            Satuan otomatis ({{ data.chart.unit }}). Pilih interface dan rentang waktu untuk melihat kejenuhan bandwidth.
+                        </p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <select
+                            :value="activeInterface"
+                            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-800"
+                            aria-label="Pilih interface router"
+                            @change="changeInterface"
+                        >
+                            <option v-for="iface in data.interfaces" :key="iface.value" :value="iface.value">{{ iface.label }}</option>
+                        </select>
+                        <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                            <button
+                                v-for="r in ranges"
+                                :key="r.id"
+                                type="button"
+                                :class="[
+                                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                    activeRange === r.id
+                                        ? 'bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-blue-300'
+                                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                                ]"
+                                @click="changeRange(r.id)"
+                            >
+                                {{ r.label }}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <TrafficChart
+                    :labels="data.chart.labels"
+                    :rx-bps="data.chart.rx_bps"
+                    :tx-bps="data.chart.tx_bps"
+                    :unit="data.chart.unit"
+                    :divisor="data.chart.divisor"
+                />
+            </div>
+
+            <!-- Bottom Grid: 5 Top User + Recent Alerts -->
+            <div class="grid grid-cols-1 gap-6 xl:grid-cols-3">
+                <!-- 5 Top User (FR-04, FR-07) -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 xl:col-span-2">
+                    <div class="mb-4 flex items-center justify-between">
+                        <div>
+                            <h2 class="text-base font-semibold">5 Top User Pemakai Bandwidth Saat Ini</h2>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">
+                                Identifikasi cepat perangkat penyedot bandwidth dan ambil tindakan langsung.
+                            </p>
+                        </div>
+                        <Link href="/bandwidth" class="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                            Lihat semua →
+                        </Link>
+                    </div>
+
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead class="border-b border-slate-200 text-xs text-slate-500 uppercase dark:border-slate-800 dark:text-slate-400">
+                                <tr>
+                                    <th class="pb-2.5 pr-3">Perangkat</th>
+                                    <th class="pb-2.5 pr-3">Download</th>
+                                    <th class="pb-2.5 pr-3">Upload</th>
+                                    <th class="pb-2.5 pr-3">Porsi</th>
+                                    <th class="pb-2.5 text-right">Aksi Cepat</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                                <tr v-for="u in data.top_users" :key="u.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                    <td class="py-3 pr-3">
+                                        <div class="flex flex-wrap items-center gap-1.5 font-medium">
+                                            <span>{{ u.name }}</span>
+                                            <span
+                                                v-if="data.is_multi_mode && u.router_name"
+                                                class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"
+                                            >
+                                                {{ u.router_name }}
+                                            </span>
+                                        </div>
+                                        <div class="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                                            <span>{{ u.ip_address }}</span>
+                                            <span v-if="u.bandwidth_limit_down" class="rounded bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                                                Limit {{ u.bandwidth_limit_up }}/{{ u.bandwidth_limit_down }}
+                                            </span>
+                                            <span v-if="u.dns_bypass_suspected" class="rounded bg-rose-100 px-1.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">
+                                                Bypass DNS
+                                            </span>
+                                        </div>
+                                    </td>
+                                    <td class="py-3 pr-3 font-semibold text-blue-600 dark:text-blue-400">{{ u.download_formatted }}</td>
+                                    <td class="py-3 pr-3 text-emerald-600 dark:text-emerald-400">{{ u.upload_formatted }}</td>
+                                    <td class="py-3 pr-3">
+                                        <div class="flex items-center gap-2">
+                                            <div class="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                                                <div class="h-full rounded-full bg-blue-600" :style="{ width: `${Math.min(100, u.percent)}%` }" />
+                                            </div>
+                                            <span class="text-xs font-medium">{{ u.percent }}%</span>
+                                        </div>
+                                    </td>
+                                    <td class="py-3 text-right">
+                                        <div class="inline-flex items-center gap-1">
+                                            <Link
+                                                :href="`/activities/device/${u.id}`"
+                                                class="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                                title="Lihat website yang diakses"
+                                            >
+                                                <Eye class="h-3.5 w-3.5" />
+                                            </Link>
+                                            <button
+                                                v-if="isAdmin && !u.is_protected"
+                                                type="button"
+                                                class="rounded-md border border-amber-200 bg-amber-50 p-1.5 text-amber-700 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                                                title="Atur batas bandwidth"
+                                                @click="openControl('limit', u)"
+                                            >
+                                                <Gauge class="h-3.5 w-3.5" />
+                                            </button>
+                                            <button
+                                                v-if="!u.is_protected && !u.is_blocked"
+                                                type="button"
+                                                class="rounded-md border border-rose-200 bg-rose-50 p-1.5 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
+                                                title="Blokir perangkat"
+                                                @click="openControl('block', u)"
+                                            >
+                                                <Ban class="h-3.5 w-3.5" />
+                                            </button>
+                                        </div>
+                                    </td>
+                                </tr>
+                                <tr v-if="data.top_users.length === 0">
+                                    <td colspan="5" class="py-6 text-center text-xs text-slate-500">Belum ada aktivitas perangkat aktif.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Alert Terbaru -->
+                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                    <div class="mb-4 flex items-center justify-between">
+                        <h2 class="text-base font-semibold">Peringatan Terbaru</h2>
+                        <Link href="/alerts" class="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                            Kelola →
+                        </Link>
+                    </div>
+                    <div class="space-y-3">
+                        <div
+                            v-for="alert in data.recent_alerts"
+                            :key="alert.id"
+                            class="rounded-lg border border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-800/50"
+                        >
+                            <div class="flex items-center justify-between gap-2">
+                                <span
+                                    :class="[
+                                        'rounded px-1.5 py-0.5 text-[10px] font-bold uppercase',
+                                        alert.event_type === 'resolved'
+                                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                            : alert.severity === 'critical'
+                                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                              : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300',
+                                    ]"
+                                >
+                                    {{ alert.event_type === 'resolved' ? 'Pulih' : alert.severity }}
+                                </span>
+                                <span class="text-[11px] text-slate-400">{{ alert.time }}</span>
+                            </div>
+                            <div class="mt-1 flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+                                <span>{{ alert.title }}</span>
+                                <span
+                                    v-if="data.is_multi_mode && alert.router_name"
+                                    class="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                                >
+                                    {{ alert.router_name }}
+                                </span>
+                            </div>
+                            <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{{ alert.message }}</p>
+                        </div>
+                        <p v-if="data.recent_alerts.length === 0" class="py-6 text-center text-xs text-slate-500">
+                            Belum ada peringatan tercatat.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <DeviceControlModals
+            :mode="modalMode"
+            :device="modalDevice"
+            :is-admin="isAdmin"
+            :technician-max-block-minutes="data?.router?.technician_max_block_minutes || 60"
+            @close="modalMode = null"
+        />
+    </AppLayout>
+</template>

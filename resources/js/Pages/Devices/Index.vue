@@ -1,0 +1,316 @@
+<script setup>
+import { computed, ref } from 'vue';
+import { Head, Link, router, useForm, usePage } from '@inertiajs/vue3';
+import AppLayout from '@/Layouts/AppLayout.vue';
+import DeviceControlModals from '@/Components/DeviceControlModals.vue';
+import Pagination from '@/Components/Pagination.vue';
+import { Ban, CheckCircle, Eye, Gauge, Pencil, Search, Shield, ShieldAlert, Trash2, X } from 'lucide-vue-next';
+
+const props = defineProps({
+    devices: { type: Object, required: true },
+    filters: { type: Object, required: true },
+    technicianMaxBlockMinutes: { type: Number, default: 60 },
+});
+
+const page = usePage();
+const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
+const isMultiRouter = computed(() => Boolean(page.props.routerContext?.is_all));
+
+const search = ref(props.filters.search || '');
+const status = ref(props.filters.status || 'all');
+const sort = ref(props.filters.sort || 'bandwidth');
+
+const modalMode = ref(null);
+const modalDevice = ref(null);
+const editingDevice = ref(null);
+
+const editForm = useForm({
+    custom_label: '',
+    is_protected: false,
+});
+
+function applyFilters() {
+    router.get(
+        '/devices',
+        { search: search.value, status: status.value, sort: sort.value },
+        { preserveState: true, replace: true }
+    );
+}
+
+function openEdit(device) {
+    editingDevice.value = device;
+    editForm.custom_label = device.custom_label || '';
+    editForm.is_protected = device.is_protected;
+}
+
+function submitEdit() {
+    if (!editingDevice.value) return;
+    editForm.patch(`/devices/${editingDevice.value.id}`, {
+        preserveScroll: true,
+        onSuccess: () => {
+            editingDevice.value = null;
+        },
+    });
+}
+
+function removeLimit(device) {
+    if (!confirm(`Hapus batas bandwidth pada ${device.display_name} (${device.ip_address})?`)) return;
+    router.delete(`/devices/${device.id}/limit`, { preserveScroll: true });
+}
+
+function unblock(device) {
+    if (!confirm(`Izinkan kembali akses jaringan untuk ${device.display_name} (${device.ip_address})?`)) return;
+    router.post(`/devices/${device.id}/unblock`, {}, { preserveScroll: true });
+}
+</script>
+
+<template>
+    <Head title="Perangkat Terhubung" />
+    <AppLayout>
+        <template #header>
+            <h1 class="text-lg font-bold tracking-tight">Daftar Perangkat Terhubung</h1>
+        </template>
+
+        <div class="space-y-4">
+            <!-- Filter Bar -->
+            <form
+                class="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 md:flex-row md:items-center"
+                @submit.prevent="applyFilters"
+            >
+                <div class="relative flex-1">
+                    <Search class="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
+                    <input
+                        v-model="search"
+                        type="text"
+                        placeholder="Cari IP, MAC address, hostname, atau label perangkat..."
+                        class="w-full rounded-lg border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    />
+                </div>
+                <select
+                    v-model="status"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    @change="applyFilters"
+                >
+                    <option value="all">Semua Status</option>
+                    <option value="online">Online</option>
+                    <option value="offline">Offline</option>
+                    <option value="limited">Dilimit</option>
+                    <option value="blocked">Diblokir</option>
+                    <option value="protected">Daftar Proteksi</option>
+                </select>
+                <select
+                    v-model="sort"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    @change="applyFilters"
+                >
+                    <option value="bandwidth">Urutkan: Bandwidth Terbesar</option>
+                    <option value="ip">Urutkan: Alamat IP</option>
+                    <option value="hostname">Urutkan: Hostname</option>
+                    <option value="last_seen">Urutkan: Terakhir Terlihat</option>
+                </select>
+                <button
+                    type="submit"
+                    class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+                >
+                    Filter
+                </button>
+            </form>
+
+            <!-- Devices Table -->
+            <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-sm">
+                        <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
+                            <tr>
+                                <th class="px-4 py-3">Perangkat / Label</th>
+                                <th class="px-4 py-3">IP &amp; MAC</th>
+                                <th class="px-4 py-3">Status</th>
+                                <th class="px-4 py-3">Traffic Saat Ini</th>
+                                <th class="px-4 py-3">Limit / Blokir</th>
+                                <th class="px-4 py-3">Terakhir Terlihat</th>
+                                <th class="px-4 py-3 text-right">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                            <tr v-for="d in devices.data" :key="d.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                <td class="px-4 py-3">
+                                    <div class="flex flex-wrap items-center gap-1.5 font-semibold">
+                                        <span>{{ d.display_name }}</span>
+                                        <span
+                                            v-if="isMultiRouter && d.router_name"
+                                            class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"
+                                        >
+                                            {{ d.router_name }}
+                                        </span>
+                                        <Shield
+                                            v-if="d.is_protected"
+                                            class="h-3.5 w-3.5 text-blue-600 dark:text-blue-400"
+                                            title="Perangkat dilindungi (tidak bisa diblokir/dilimit)"
+                                        />
+                                    </div>
+                                    <div class="text-xs text-slate-500 dark:text-slate-400">Hostname: {{ d.hostname }}</div>
+                                </td>
+                                <td class="px-4 py-3 font-mono text-xs">
+                                    <div class="font-semibold text-slate-800 dark:text-slate-200">{{ d.ip_address }}</div>
+                                    <div class="text-slate-400">{{ d.mac_address }}</div>
+                                </td>
+                                <td class="px-4 py-3">
+                                    <div class="flex flex-wrap items-center gap-1">
+                                        <span
+                                            :class="[
+                                                'inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                                                d.is_online
+                                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400',
+                                            ]"
+                                        >
+                                            {{ d.is_online ? 'Online' : 'Offline' }}
+                                        </span>
+                                        <span
+                                            v-if="d.dns_bypass_suspected"
+                                            class="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
+                                        >
+                                            <ShieldAlert class="h-3 w-3" /> Bypass DNS
+                                        </span>
+                                    </div>
+                                </td>
+                                <td class="px-4 py-3 text-xs">
+                                    <div class="font-semibold text-blue-600 dark:text-blue-400">↓ {{ d.download_formatted }}</div>
+                                    <div class="text-emerald-600 dark:text-emerald-400">↑ {{ d.upload_formatted }}</div>
+                                </td>
+                                <td class="px-4 py-3 text-xs">
+                                    <div v-if="d.is_blocked" class="space-y-0.5">
+                                        <span class="inline-flex rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">
+                                            Diblokir
+                                        </span>
+                                        <div v-if="d.blocked_until" class="text-[11px] text-slate-500">s/d {{ d.blocked_until }}</div>
+                                        <div v-if="d.block_reason" class="text-[11px] text-slate-400">{{ d.block_reason }}</div>
+                                    </div>
+                                    <div v-else-if="d.bandwidth_limit_down" class="flex items-center gap-1.5">
+                                        <span class="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                                            ↑{{ d.bandwidth_limit_up }} / ↓{{ d.bandwidth_limit_down }}
+                                        </span>
+                                        <button
+                                            v-if="isAdmin"
+                                            type="button"
+                                            class="text-slate-400 hover:text-rose-600"
+                                            title="Hapus limit"
+                                            @click="removeLimit(d)"
+                                        >
+                                            <Trash2 class="h-3.5 w-3.5" />
+                                        </button>
+                                    </div>
+                                    <span v-else class="text-slate-400">Tanpa batas</span>
+                                </td>
+                                <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">{{ d.last_seen_at }}</td>
+                                <td class="px-4 py-3 text-right">
+                                    <div class="inline-flex items-center gap-1">
+                                        <Link
+                                            :href="`/activities/device/${d.id}`"
+                                            class="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                            title="Aktivitas domain perangkat"
+                                        >
+                                            <Eye class="h-3.5 w-3.5" />
+                                        </Link>
+                                        <button
+                                            v-if="isAdmin"
+                                            type="button"
+                                            class="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                            title="Beri label / proteksi"
+                                            @click="openEdit(d)"
+                                        >
+                                            <Pencil class="h-3.5 w-3.5" />
+                                        </button>
+                                        <button
+                                            v-if="isAdmin && !d.is_protected"
+                                            type="button"
+                                            class="rounded-md border border-amber-200 bg-amber-50 p-1.5 text-amber-700 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                                            title="Limit bandwidth"
+                                            @click="
+                                                modalMode = 'limit';
+                                                modalDevice = d;
+                                            "
+                                        >
+                                            <Gauge class="h-3.5 w-3.5" />
+                                        </button>
+                                        <button
+                                            v-if="!d.is_blocked && !d.is_protected"
+                                            type="button"
+                                            class="rounded-md border border-rose-200 bg-rose-50 p-1.5 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
+                                            title="Blokir perangkat"
+                                            @click="
+                                                modalMode = 'block';
+                                                modalDevice = d;
+                                            "
+                                        >
+                                            <Ban class="h-3.5 w-3.5" />
+                                        </button>
+                                        <button
+                                            v-if="d.is_blocked && isAdmin"
+                                            type="button"
+                                            class="rounded-md border border-emerald-200 bg-emerald-50 p-1.5 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                            title="Izinkan kembali"
+                                            @click="unblock(d)"
+                                        >
+                                            <CheckCircle class="h-3.5 w-3.5" />
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+                            <tr v-if="devices.data.length === 0">
+                                <td colspan="7" class="px-4 py-8 text-center text-sm text-slate-500">Tidak ada perangkat yang cocok dengan filter.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <Pagination :links="devices.links" />
+        </div>
+
+        <!-- Edit Label & Protection Modal (Admin) -->
+        <div
+            v-if="editingDevice"
+            class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+            @click.self="editingDevice = null"
+        >
+            <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                <div class="mb-4 flex items-center justify-between">
+                    <h3 class="text-base font-semibold">Edit Label &amp; Proteksi Perangkat</h3>
+                    <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" @click="editingDevice = null">
+                        <X class="h-5 w-5" />
+                    </button>
+                </div>
+                <form class="space-y-4" @submit.prevent="submitEdit">
+                    <div>
+                        <label class="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Label / Nama Perangkat</label>
+                        <input
+                            v-model="editForm.custom_label"
+                            type="text"
+                            placeholder="Contoh: Laptop Bu Ani (Keuangan)"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                        />
+                    </div>
+                    <label class="flex items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+                        <input v-model="editForm.is_protected" type="checkbox" class="mt-0.5 rounded border-blue-400" />
+                        <span>Masukkan ke <strong>Daftar Proteksi</strong> (gateway, server penting, atau perangkat IT agar tidak bisa diblokir/dilimit secara tidak sengaja).</span>
+                    </label>
+                    <div class="flex justify-end gap-2">
+                        <button type="button" class="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700" @click="editingDevice = null">Batal</button>
+                        <button type="submit" :disabled="editForm.processing" class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                            Simpan
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <DeviceControlModals
+            :mode="modalMode"
+            :device="modalDevice"
+            :is-admin="isAdmin"
+            :technician-max-block-minutes="technicianMaxBlockMinutes"
+            @close="modalMode = null"
+        />
+    </AppLayout>
+</template>

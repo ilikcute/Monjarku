@@ -1,7 +1,7 @@
 <?php
 
-test('the application returns a successful response', function () {
-    $response = $this->get('/');
+use function Pest\Laravel\get;
 
-    $response->assertStatus(200);
+test('guest is redirected to login page', function () {
+    get('/')->assertRedirect('/login');
 });
