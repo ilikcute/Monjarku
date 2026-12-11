@@ -3,6 +3,8 @@
 use App\Jobs\SendTelegramAlertJob;
 use App\Models\AlertEvent;
 use App\Models\AlertRule;
+use App\Models\Device;
+use App\Models\DeviceTrafficSample;
 use App\Models\NotificationSetting;
 use App\Models\Router;
 use App\Services\AlertEvaluatorService;
@@ -93,4 +95,70 @@ it('sends Telegram alert via Bot API and records delivery status', function () {
     expect($event->fresh()->telegram_status)->toBe('sent');
     expect($event->fresh()->telegram_attempts)->toBe(1);
     Http::assertSent(fn ($req) => str_contains($req->url(), 'sendMessage') && str_contains($req['text'], 'Router Offline'));
+});
+
+it('requires sustained user bandwidth above threshold for duration_minutes before firing', function () {
+    Queue::fake();
+
+    $router = Router::create([
+        'name' => 'Router Kantor',
+        'host' => '192.168.88.2',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 150,
+        'polling_interval_seconds' => 60,
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+
+    AlertRule::create([
+        'router_id' => $router->id,
+        'name' => 'User Melebihi Batas Bandwidth',
+        'metric_type' => AlertRule::METRIC_USER_BANDWIDTH,
+        'threshold_value' => 50,
+        'duration_minutes' => 3,
+        'cooldown_minutes' => 15,
+        'is_active' => true,
+    ]);
+
+    $device = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.88.50',
+        'hostname' => 'AP-Guest',
+        'is_online' => true,
+        'current_rx_bps' => 55_000_000,
+        'current_tx_bps' => 2_000_000,
+    ]);
+
+    // Only 1 recent spike sample -> must NOT fire for 3-minute duration rule.
+    DeviceTrafficSample::create([
+        'router_id' => $router->id,
+        'device_id' => $device->id,
+        'rx_bytes_delta' => 400_000_000,
+        'tx_bytes_delta' => 15_000_000,
+        'rx_bps' => 55_000_000,
+        'tx_bps' => 2_000_000,
+        'recorded_at' => now(),
+    ]);
+
+    $evaluator = app(AlertEvaluatorService::class);
+    expect($evaluator->evaluate($router))->toHaveCount(0);
+
+    // Add 2 earlier consecutive samples above 50 Mbps -> now 3 full minutes sustained -> MUST fire.
+    foreach ([1, 2] as $minutesAgo) {
+        DeviceTrafficSample::create([
+            'router_id' => $router->id,
+            'device_id' => $device->id,
+            'rx_bytes_delta' => 400_000_000,
+            'tx_bytes_delta' => 15_000_000,
+            'rx_bps' => 52_000_000,
+            'tx_bps' => 1_000_000,
+            'recorded_at' => now()->subMinutes($minutesAgo),
+        ]);
+    }
+
+    $events = $evaluator->evaluate($router->fresh());
+    expect($events)->toHaveCount(1);
+    expect($events[0]->event_type)->toBe('triggered');
+    expect($events[0]->message)->toContain('selama 3 menit');
 });

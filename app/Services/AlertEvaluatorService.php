@@ -6,6 +6,7 @@ use App\Jobs\SendTelegramAlertJob;
 use App\Models\AlertEvent;
 use App\Models\AlertRule;
 use App\Models\Device;
+use App\Models\DeviceTrafficSample;
 use App\Models\DnsBypassEvent;
 use App\Models\IspLinkCheck;
 use App\Models\Router;
@@ -214,21 +215,60 @@ class AlertEvaluatorService
     {
         $thresholdMbps = (float) ($rule->threshold_value ?? 25);
         $thresholdBps = (int) round($thresholdMbps * 1_000_000);
+        $durationMinutes = max(1, (int) $rule->duration_minutes);
 
-        $topDevice = Device::query()
+        $candidates = Device::query()
             ->where('router_id', $router->id)
             ->where('is_online', true)
+            ->whereRaw('(current_rx_bps + current_tx_bps) >= ?', [$thresholdBps])
             ->orderByRaw('(current_rx_bps + current_tx_bps) DESC')
-            ->first();
+            ->get();
 
-        $totalBps = $topDevice ? ($topDevice->current_rx_bps + $topDevice->current_tx_bps) : 0;
-        $triggered = $topDevice !== null && $totalBps >= $thresholdBps;
+        $topDevice = $candidates->first()
+            ?? Device::query()
+                ->where('router_id', $router->id)
+                ->where('is_online', true)
+                ->orderByRaw('(current_rx_bps + current_tx_bps) DESC')
+                ->first();
+
+        $offender = null;
+        if ($durationMinutes <= 1) {
+            $offender = $candidates->first();
+        } else {
+            $intervalSeconds = max(15, (int) ($router->polling_interval_seconds ?: 60));
+            $requiredSamples = max(2, (int) ceil(($durationMinutes * 60) / $intervalSeconds));
+            $windowStart = now()->subMinutes($durationMinutes + 1);
+
+            foreach ($candidates as $device) {
+                $samples = DeviceTrafficSample::query()
+                    ->where('router_id', $router->id)
+                    ->where('device_id', $device->id)
+                    ->where('recorded_at', '>=', $windowStart)
+                    ->orderByDesc('recorded_at')
+                    ->orderByDesc('id')
+                    ->limit($requiredSamples)
+                    ->get();
+
+                $sustained = $samples->count() >= $requiredSamples
+                    && $samples->every(fn (DeviceTrafficSample $s) => ($s->rx_bps + $s->tx_bps) >= $thresholdBps);
+
+                if ($sustained) {
+                    $offender = $device;
+                    break;
+                }
+            }
+        }
+
+        $displayDevice = $offender ?? $topDevice;
+        $totalBps = $displayDevice ? ($displayDevice->current_rx_bps + $displayDevice->current_tx_bps) : 0;
+        $triggered = $offender !== null;
 
         return [
             'triggered' => $triggered,
             'severity' => 'warning',
-            'message' => $topDevice
-                ? "Perangkat {$topDevice->displayName()} ({$topDevice->ip_address}) memakai {$this->calculator->formatRate($totalBps)} (melebihi batas {$thresholdMbps} Mbps)."
+            'message' => $offender
+                ? "Perangkat {$offender->displayName()} ({$offender->ip_address}) memakai {$this->calculator->formatRate($totalBps)} (melebihi batas {$thresholdMbps} Mbps"
+                    .($durationMinutes > 1 ? " selama {$durationMinutes} menit)." : ').')
                 : '',
             'resolved_message' => 'Tidak ada perangkat yang melebihi batas pemakaian bandwidth.',
             'current_value' => $this->calculator->formatRate($totalBps),
