@@ -79,5 +79,6 @@ Artisan::command('netwatch:send-scheduled-report', function (ReportService $repo
 // Scheduled jobs with overlap protection (FR-03, FR-11, FR-19, NFR Keandalan).
 Schedule::command('netwatch:poll')->everyMinute()->withoutOverlapping(5);
 Schedule::command('netwatch:check-health')->everyMinute()->withoutOverlapping(2);
+Schedule::command('queue:work --stop-when-empty --max-time=45 --tries=3')->everyMinute()->withoutOverlapping(2);
 Schedule::command('netwatch:aggregate')->hourly()->withoutOverlapping(30);
 Schedule::command('netwatch:send-scheduled-report')->hourly()->withoutOverlapping(10);
