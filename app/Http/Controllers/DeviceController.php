@@ -51,6 +51,9 @@ class DeviceController extends Controller
             'blocked' => $query->where('is_blocked', true),
             'limited' => $query->whereNotNull('bandwidth_limit_down'),
             'protected' => $query->where('is_protected', true),
+            'block_game_sosmed' => $query->where('access_profile', Device::PROFILE_BLOCK_GAME_SOSMED),
+            'only_chat_google' => $query->where('access_profile', Device::PROFILE_ONLY_CHAT_GOOGLE),
+            'restricted' => $query->where('access_profile', '!=', Device::PROFILE_NORMAL),
             default => null,
         };
 
@@ -79,6 +82,9 @@ class DeviceController extends Controller
                 'is_blocked' => $d->is_blocked,
                 'blocked_until' => $d->blocked_until?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y'),
                 'block_reason' => $d->block_reason,
+                'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
+                'access_profile_label' => $d->accessProfileLabel(),
+                'access_profile_reason' => $d->access_profile_reason,
                 'bandwidth_limit_up' => $d->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d->bandwidth_limit_down,
                 'dns_bypass_suspected' => $d->dns_bypass_suspected,
@@ -94,6 +100,7 @@ class DeviceController extends Controller
                 'dir' => $direction,
             ],
             'technicianMaxBlockMinutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
+            'accessProfileOptions' => Device::accessProfileOptions(),
         ]);
     }
 
@@ -202,6 +209,37 @@ class DeviceController extends Controller
             $this->control->unblockDevice($request->user(), $device);
 
             return back()->with('success', "Blokir perangkat {$device->displayName()} berhasil dibuka.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function setAccessProfile(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('manage-access-profile');
+
+        $data = $request->validate([
+            'access_profile' => [
+                'required',
+                'string',
+                'in:'.implode(',', [
+                    Device::PROFILE_NORMAL,
+                    Device::PROFILE_BLOCK_GAME_SOSMED,
+                    Device::PROFILE_ONLY_CHAT_GOOGLE,
+                ]),
+            ],
+            'reason' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        try {
+            $updated = $this->control->applyAccessProfile(
+                $request->user(),
+                $device,
+                $data['access_profile'],
+                $data['reason'] ?? null
+            );
+
+            return back()->with('success', "Profil akses {$updated->displayName()} diubah ke {$updated->accessProfileLabel()}.");
         } catch (DomainException $e) {
             return back()->with('error', $e->getMessage());
         }

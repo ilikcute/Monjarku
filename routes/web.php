@@ -33,6 +33,7 @@ Route::middleware('auth')->group(function () {
     Route::delete('/devices/{device}/limit', [DeviceController::class, 'removeLimit'])->name('devices.limit.remove');
     Route::post('/devices/{device}/block', [DeviceController::class, 'block'])->name('devices.block');
     Route::post('/devices/{device}/unblock', [DeviceController::class, 'unblock'])->name('devices.unblock');
+    Route::post('/devices/{device}/access-profile', [DeviceController::class, 'setAccessProfile'])->name('devices.access-profile');
 
     // Bandwidth analysis, categories & DNS bypass detection (FR-07, FR-08, FR-10)
     Route::get('/bandwidth', [BandwidthController::class, 'index'])->name('bandwidth.index');

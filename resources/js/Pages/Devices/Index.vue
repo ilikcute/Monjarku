@@ -6,12 +6,13 @@ import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import Pagination from '@/Components/Pagination.vue';
 import SortableTh from '@/Components/SortableTh.vue';
 import { useTableSort } from '@/composables/useTableSort';
-import { Ban, CheckCircle, Eye, Gauge, Pencil, Search, Shield, ShieldAlert, Trash2, X } from 'lucide-vue-next';
+import { Ban, CheckCircle, Eye, Gauge, Pencil, Search, Shield, ShieldAlert, SlidersHorizontal, Trash2, X } from 'lucide-vue-next';
 
 const props = defineProps({
     devices: { type: Object, required: true },
     filters: { type: Object, required: true },
     technicianMaxBlockMinutes: { type: Number, default: 60 },
+    accessProfileOptions: { type: Array, default: () => [] },
 });
 
 const page = usePage();
@@ -38,7 +39,12 @@ const devicesSort = useTableSort(() => props.devices.data, {
         is_online: { type: 'boolean', defaultDirection: 'desc' },
         total_bps: { type: 'number', defaultDirection: 'desc' },
         control: {
-            getter: (d) => (d.is_blocked ? 2 : d.bandwidth_limit_down ? 1 : 0),
+            getter: (d) => {
+                if (d.is_blocked) return 4;
+                if (d.access_profile === 'only_chat_google') return 3;
+                if (d.access_profile === 'block_game_sosmed') return 2;
+                return d.bandwidth_limit_down ? 1 : 0;
+            },
             type: 'number',
             defaultDirection: 'desc',
         },
@@ -114,6 +120,9 @@ function unblock(device) {
                     <option value="online">Online</option>
                     <option value="offline">Offline</option>
                     <option value="limited">Dilimit</option>
+                    <option value="restricted">Profil Akses Dibatasi (Pola A/B)</option>
+                    <option value="block_game_sosmed">Pola A: Blokir Game &amp; Sosmed</option>
+                    <option value="only_chat_google">Pola B: Hanya WA, Telegram &amp; Google</option>
                     <option value="blocked">Diblokir</option>
                     <option value="protected">Daftar Proteksi</option>
                 </select>
@@ -145,7 +154,7 @@ function unblock(device) {
                                 <SortableTh column="ip_address" :sorter="devicesSort" class="px-4 py-3">IP &amp; MAC</SortableTh>
                                 <SortableTh column="is_online" :sorter="devicesSort" class="px-4 py-3">Status</SortableTh>
                                 <SortableTh column="total_bps" :sorter="devicesSort" class="px-4 py-3">Traffic Saat Ini</SortableTh>
-                                <SortableTh column="control" :sorter="devicesSort" class="px-4 py-3">Limit / Blokir</SortableTh>
+                                <SortableTh column="control" :sorter="devicesSort" class="px-4 py-3">Kontrol &amp; Profil Akses</SortableTh>
                                 <SortableTh column="last_seen_at" :sorter="devicesSort" class="px-4 py-3">Terakhir Terlihat</SortableTh>
                                 <th class="px-4 py-3 text-right">Aksi</th>
                             </tr>
@@ -198,28 +207,52 @@ function unblock(device) {
                                     <div class="text-emerald-600 dark:text-emerald-400">↑ {{ d.upload_formatted }}</div>
                                 </td>
                                 <td class="px-4 py-3 text-xs">
-                                    <div v-if="d.is_blocked" class="space-y-0.5">
-                                        <span class="inline-flex rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">
-                                            Diblokir
-                                        </span>
-                                        <div v-if="d.blocked_until" class="text-[11px] text-slate-500">s/d {{ d.blocked_until }}</div>
-                                        <div v-if="d.block_reason" class="text-[11px] text-slate-400">{{ d.block_reason }}</div>
-                                    </div>
-                                    <div v-else-if="d.bandwidth_limit_down" class="flex items-center gap-1.5">
-                                        <span class="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
-                                            ↑{{ d.bandwidth_limit_up }} / ↓{{ d.bandwidth_limit_down }}
-                                        </span>
-                                        <button
-                                            v-if="isAdmin"
-                                            type="button"
-                                            class="text-slate-400 hover:text-rose-600"
-                                            title="Hapus limit"
-                                            @click="removeLimit(d)"
+                                    <div class="space-y-1">
+                                        <div v-if="d.is_blocked" class="space-y-0.5">
+                                            <span class="inline-flex rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">
+                                                Diblokir
+                                            </span>
+                                            <div v-if="d.blocked_until" class="text-[11px] text-slate-500">s/d {{ d.blocked_until }}</div>
+                                            <div v-if="d.block_reason" class="text-[11px] text-slate-400">{{ d.block_reason }}</div>
+                                        </div>
+
+                                        <div v-if="d.access_profile && d.access_profile !== 'normal'" class="space-y-0.5">
+                                            <span
+                                                :class="[
+                                                    'inline-flex rounded px-1.5 py-0.5 font-semibold',
+                                                    d.access_profile === 'only_chat_google'
+                                                        ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900/50 dark:text-cyan-300'
+                                                        : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-300',
+                                                ]"
+                                                :title="d.access_profile_reason || d.access_profile_label"
+                                            >
+                                                {{ d.access_profile_label }}
+                                            </span>
+                                            <div v-if="d.access_profile_reason" class="text-[11px] text-slate-400">{{ d.access_profile_reason }}</div>
+                                        </div>
+
+                                        <div v-if="d.bandwidth_limit_down" class="flex items-center gap-1.5">
+                                            <span class="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                                                ↑{{ d.bandwidth_limit_up }} / ↓{{ d.bandwidth_limit_down }}
+                                            </span>
+                                            <button
+                                                v-if="isAdmin"
+                                                type="button"
+                                                class="text-slate-400 hover:text-rose-600"
+                                                title="Hapus limit"
+                                                @click="removeLimit(d)"
+                                            >
+                                                <Trash2 class="h-3.5 w-3.5" />
+                                            </button>
+                                        </div>
+
+                                        <span
+                                            v-if="!d.is_blocked && (!d.access_profile || d.access_profile === 'normal') && !d.bandwidth_limit_down"
+                                            class="text-slate-400"
                                         >
-                                            <Trash2 class="h-3.5 w-3.5" />
-                                        </button>
+                                            Tanpa batas
+                                        </span>
                                     </div>
-                                    <span v-else class="text-slate-400">Tanpa batas</span>
                                 </td>
                                 <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">{{ d.last_seen_at }}</td>
                                 <td class="px-4 py-3 text-right">
@@ -239,6 +272,18 @@ function unblock(device) {
                                             @click="openEdit(d)"
                                         >
                                             <Pencil class="h-3.5 w-3.5" />
+                                        </button>
+                                        <button
+                                            v-if="isAdmin && !d.is_protected"
+                                            type="button"
+                                            class="rounded-md border border-indigo-200 bg-indigo-50 p-1.5 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                            title="Atur profil akses (Pola A / Pola B)"
+                                            @click="
+                                                modalMode = 'profile';
+                                                modalDevice = d;
+                                            "
+                                        >
+                                            <SlidersHorizontal class="h-3.5 w-3.5" />
                                         </button>
                                         <button
                                             v-if="isAdmin && !d.is_protected"
@@ -329,6 +374,7 @@ function unblock(device) {
             :device="modalDevice"
             :is-admin="isAdmin"
             :technician-max-block-minutes="technicianMaxBlockMinutes"
+            :access-profile-options="accessProfileOptions"
             @close="modalMode = null"
         />
     </AppLayout>

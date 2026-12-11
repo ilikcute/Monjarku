@@ -69,4 +69,6 @@ interface MikroTikClient
     public function addBlockedAddress(Router $router, string $ip, string $comment, ?int $durationMinutes = null): void;
 
     public function removeBlockedAddress(Router $router, string $ip): void;
+
+    public function setAccessProfileAddress(Router $router, string $ip, string $profile, string $comment): void;
 }

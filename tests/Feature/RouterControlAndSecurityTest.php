@@ -119,3 +119,64 @@ it('never leaks encrypted router credentials to UI or serialization', function (
     expect($response->getContent())->not->toContain('super_secret_read_pw');
     expect($response->getContent())->not->toContain('super_secret_write_pw');
 });
+
+it('applies Pola A and Pola B access profiles with RBAC, protection guard, filtering, and audit logs', function () {
+    [$admin, $tech, $router, $device, $protected] = seedControlScenario();
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_BLOCK_GAME_SOSMED, Mockery::type('string'));
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_ONLY_CHAT_GOOGLE, Mockery::type('string'));
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_NORMAL, Mockery::type('string'));
+    app()->instance(MikroTikClient::class, $mock);
+
+    // Technician cannot change access profiles.
+    actingAs($tech)
+        ->post("/devices/{$device->id}/access-profile", ['access_profile' => Device::PROFILE_BLOCK_GAME_SOSMED])
+        ->assertForbidden();
+
+    // Protected device cannot be restricted even by Admin.
+    actingAs($admin)
+        ->post("/devices/{$protected->id}/access-profile", ['access_profile' => Device::PROFILE_ONLY_CHAT_GOOGLE])
+        ->assertSessionHas('error');
+    expect($protected->fresh()->access_profile)->toBe(Device::PROFILE_NORMAL);
+
+    // Admin applies Pola A (Blokir Game & Sosmed).
+    actingAs($admin)
+        ->post("/devices/{$device->id}/access-profile", [
+            'access_profile' => Device::PROFILE_BLOCK_GAME_SOSMED,
+            'reason' => 'Fokus jam kerja',
+        ])
+        ->assertSessionHas('success');
+    expect($device->fresh()->access_profile)->toBe(Device::PROFILE_BLOCK_GAME_SOSMED);
+    expect($device->fresh()->access_profile_reason)->toBe('Fokus jam kerja');
+
+    // Admin switches to Pola B (Hanya WA, Telegram & Google).
+    actingAs($admin)
+        ->post("/devices/{$device->id}/access-profile", [
+            'access_profile' => Device::PROFILE_ONLY_CHAT_GOOGLE,
+            'reason' => 'PC operasional gudang',
+        ])
+        ->assertSessionHas('success');
+    expect($device->fresh()->access_profile)->toBe(Device::PROFILE_ONLY_CHAT_GOOGLE);
+
+    // Devices index filter by access profile returns only matching device.
+    $filtered = actingAs($admin)
+        ->get('/devices?status=only_chat_google')
+        ->assertOk()
+        ->inertiaProps('devices.data');
+    expect(collect($filtered)->pluck('ip_address')->all())->toBe(['192.168.88.50']);
+
+    // Admin resets back to Normal -> clears reason & records audit logs.
+    actingAs($admin)
+        ->post("/devices/{$device->id}/access-profile", ['access_profile' => Device::PROFILE_NORMAL])
+        ->assertSessionHas('success');
+    expect($device->fresh()->access_profile)->toBe(Device::PROFILE_NORMAL);
+    expect($device->fresh()->access_profile_reason)->toBeNull();
+    expect(AuditLog::where('action', 'set_access_profile')->where('result', 'success')->count())->toBe(3);
+});

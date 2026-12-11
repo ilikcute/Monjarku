@@ -1,13 +1,36 @@
 <script setup>
 import { ref, watch } from 'vue';
 import { useForm } from '@inertiajs/vue3';
-import { AlertTriangle, Ban, Gauge, ShieldAlert, X } from 'lucide-vue-next';
+import { AlertTriangle, Ban, Gauge, ShieldAlert, SlidersHorizontal, X } from 'lucide-vue-next';
 
 const props = defineProps({
-    mode: { type: String, default: null }, // 'limit' | 'block' | null
+    mode: { type: String, default: null }, // 'limit' | 'block' | 'profile' | null
     device: { type: Object, default: null },
     isAdmin: { type: Boolean, default: false },
     technicianMaxBlockMinutes: { type: Number, default: 60 },
+    accessProfileOptions: {
+        type: Array,
+        default: () => [
+            {
+                value: 'normal',
+                label: 'Normal (Sesuai Kebijakan Router)',
+                short_label: 'Normal',
+                description: 'Tidak ada pembatasan aplikasi/situs tambahan dari NetWatch.',
+            },
+            {
+                value: 'block_game_sosmed',
+                label: 'Pola A: Blokir Game & Sosmed',
+                short_label: 'Blokir Game & Sosmed',
+                description: 'WhatsApp, Telegram, Google, & web kerja tetap lancar; YouTube, TikTok, Instagram, Facebook, & Game Online diblokir.',
+            },
+            {
+                value: 'only_chat_google',
+                label: 'Pola B: Hanya WA, Telegram & Google',
+                short_label: 'Hanya WA/TG/Google',
+                description: 'Hanya boleh LAN/HO, WhatsApp, Telegram, & Google (tanpa YouTube); semua situs, sosmed, game, & VPN lain diblokir total.',
+            },
+        ],
+    },
 });
 
 const emit = defineEmits(['close']);
@@ -24,6 +47,11 @@ const blockForm = useForm({
     duration_minutes: 30,
 });
 
+const profileForm = useForm({
+    access_profile: 'normal',
+    reason: '',
+});
+
 watch(
     () => [props.mode, props.device],
     () => {
@@ -34,6 +62,8 @@ watch(
             limitForm.reason = '';
             blockForm.reason = '';
             blockForm.duration_minutes = props.isAdmin ? null : Math.min(30, props.technicianMaxBlockMinutes);
+            profileForm.access_profile = props.device.access_profile || 'normal';
+            profileForm.reason = props.device.access_profile_reason || '';
         }
     }
 );
@@ -53,6 +83,14 @@ function submitBlock() {
         onSuccess: () => emit('close'),
     });
 }
+
+function submitProfile() {
+    if (!props.device || !confirmed.value) return;
+    profileForm.post(`/devices/${props.device.id}/access-profile`, {
+        preserveScroll: true,
+        onSuccess: () => emit('close'),
+    });
+}
 </script>
 
 <template>
@@ -61,7 +99,7 @@ function submitBlock() {
         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
         @click.self="emit('close')"
     >
-        <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+        <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
             <div class="mb-4 flex items-start justify-between gap-3">
                 <div class="flex items-center gap-2.5">
                     <div
@@ -69,15 +107,24 @@ function submitBlock() {
                             'flex h-10 w-10 items-center justify-center rounded-lg',
                             mode === 'limit'
                                 ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300'
-                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                                : mode === 'profile'
+                                  ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300'
+                                  : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
                         ]"
                     >
                         <Gauge v-if="mode === 'limit'" class="h-5 w-5" />
+                        <SlidersHorizontal v-else-if="mode === 'profile'" class="h-5 w-5" />
                         <Ban v-else class="h-5 w-5" />
                     </div>
                     <div>
                         <h3 class="text-base font-semibold">
-                            {{ mode === 'limit' ? 'Atur Batas Bandwidth (Simple Queue)' : 'Blokir Akses Perangkat' }}
+                            {{
+                                mode === 'limit'
+                                    ? 'Atur Batas Bandwidth (Simple Queue)'
+                                    : mode === 'profile'
+                                      ? 'Atur Profil Akses Aplikasi & Situs'
+                                      : 'Blokir Akses Perangkat'
+                            }}
                         </h3>
                         <p class="text-xs text-slate-500 dark:text-slate-400">
                             {{ device.display_name || device.name }} ({{ device.ip_address }})
@@ -158,6 +205,72 @@ function submitBlock() {
                         class="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
                     >
                         {{ limitForm.processing ? 'Menerapkan...' : 'Terapkan Limit' }}
+                    </button>
+                </div>
+            </form>
+
+            <!-- Access Profile Form -->
+            <form v-else-if="mode === 'profile'" class="space-y-4" @submit.prevent="submitProfile">
+                <div class="space-y-2.5">
+                    <label
+                        v-for="opt in accessProfileOptions"
+                        :key="opt.value"
+                        :class="[
+                            'flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition',
+                            profileForm.access_profile === opt.value
+                                ? opt.value === 'only_chat_google'
+                                    ? 'border-cyan-500 bg-cyan-50/70 dark:border-cyan-500 dark:bg-cyan-950/40'
+                                    : opt.value === 'block_game_sosmed'
+                                      ? 'border-indigo-500 bg-indigo-50/70 dark:border-indigo-500 dark:bg-indigo-950/40'
+                                      : 'border-slate-500 bg-slate-50 dark:border-slate-500 dark:bg-slate-800/70'
+                                : 'border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/40',
+                        ]"
+                    >
+                        <input
+                            v-model="profileForm.access_profile"
+                            type="radio"
+                            name="access_profile"
+                            :value="opt.value"
+                            class="mt-1 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <div class="min-w-0 flex-1">
+                            <div class="text-sm font-semibold text-slate-800 dark:text-slate-100">{{ opt.label }}</div>
+                            <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{{ opt.description }}</p>
+                        </div>
+                    </label>
+                    <p v-if="profileForm.errors.access_profile" class="text-xs text-rose-600">{{ profileForm.errors.access_profile }}</p>
+                </div>
+
+                <div>
+                    <label class="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Catatan / Alasan Audit (Opsional)</label>
+                    <input
+                        v-model="profileForm.reason"
+                        type="text"
+                        placeholder="Misal: PC Operasional gudang — cukup WA, Telegram, & Google"
+                        class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    />
+                    <p v-if="profileForm.errors.reason" class="mt-1 text-xs text-rose-600">{{ profileForm.errors.reason }}</p>
+                </div>
+
+                <label class="flex items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-200">
+                    <input v-model="confirmed" type="checkbox" class="mt-0.5 rounded border-indigo-400" />
+                    <span>Saya mengonfirmasi pembaruan address-list profil akses di MikroTik. Perubahan ini akan tercatat di Audit Log permanen.</span>
+                </label>
+
+                <div class="flex justify-end gap-2 pt-2">
+                    <button
+                        type="button"
+                        class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                        @click="emit('close')"
+                    >
+                        Batal
+                    </button>
+                    <button
+                        type="submit"
+                        :disabled="!confirmed || profileForm.processing"
+                        class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                        {{ profileForm.processing ? 'Menerapkan...' : 'Terapkan Profil' }}
                     </button>
                 </div>
             </form>

@@ -3,6 +3,7 @@
 namespace App\Services\MikroTik;
 
 use App\Contracts\MikroTikClient;
+use App\Models\Device;
 use App\Models\Router;
 use InvalidArgumentException;
 use RuntimeException;
@@ -18,6 +19,16 @@ class RouterOsV6Client implements MikroTikClient
     private const STREAM_TIMEOUT = 8;
 
     private const BLOCK_LIST_NAME = 'netwatch-blocked';
+
+    private const PROFILE_LISTS = [
+        Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-block-game-sosmed',
+        Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-only-chat-google',
+    ];
+
+    private const PROFILE_JUMP_COMMENTS = [
+        Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-profile-block-game-sosmed',
+        Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-profile-only-chat-google',
+    ];
 
     public function testConnection(Router $router, string $mode = 'read'): array
     {
@@ -429,6 +440,65 @@ class RouterOsV6Client implements MikroTikClient
                 if (! empty($row['.id'])) {
                     $this->command($socket, '/ip/firewall/address-list/remove', ['=.id='.$row['.id']]);
                 }
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    public function setAccessProfileAddress(Router $router, string $ip, string $profile, string $comment): void
+    {
+        $this->assertValidIp($ip);
+        $safeComment = $this->sanitizeComment($comment);
+        $targetList = self::PROFILE_LISTS[$profile] ?? null;
+
+        if ($profile !== Device::PROFILE_NORMAL && $targetList === null) {
+            throw new InvalidArgumentException("Profil akses tidak dikenal: {$profile}");
+        }
+
+        $socket = $this->connectAndLogin($router, 'write');
+        try {
+            // Verify the router actually has the corresponding firewall jump rule active before assigning a profile.
+            if ($targetList !== null) {
+                $jumpComment = self::PROFILE_JUMP_COMMENTS[$profile];
+                $jumpRules = $this->command($socket, '/ip/firewall/filter/print', [
+                    '?comment='.$jumpComment,
+                    '=.proplist=.id,disabled',
+                ]);
+                $hasActiveRule = false;
+                foreach ($jumpRules as $rule) {
+                    if (($rule['disabled'] ?? 'false') !== 'true') {
+                        $hasActiveRule = true;
+                        break;
+                    }
+                }
+                if (! $hasActiveRule) {
+                    throw new RuntimeException(
+                        "Rule firewall profil akses ({$targetList}) belum terpasang atau sedang nonaktif di router {$router->name}."
+                    );
+                }
+            }
+
+            // Ensure IP never sits in two conflicting profile lists at the same time.
+            foreach (self::PROFILE_LISTS as $listName) {
+                $existing = $this->command($socket, '/ip/firewall/address-list/print', [
+                    '?list='.$listName,
+                    '?address='.$ip,
+                    '=.proplist=.id',
+                ]);
+                foreach ($existing as $row) {
+                    if (! empty($row['.id'])) {
+                        $this->command($socket, '/ip/firewall/address-list/remove', ['=.id='.$row['.id']]);
+                    }
+                }
+            }
+
+            if ($targetList !== null) {
+                $this->command($socket, '/ip/firewall/address-list/add', [
+                    '=list='.$targetList,
+                    '=address='.$ip,
+                    '=comment='.$safeComment,
+                ]);
             }
         } finally {
             fclose($socket);

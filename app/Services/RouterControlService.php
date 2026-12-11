@@ -261,4 +261,78 @@ class RouterControlService
 
         return $count;
     }
+
+    public function applyAccessProfile(
+        User $actor,
+        Device $device,
+        string $profile,
+        ?string $reason = null,
+    ): Device {
+        if (! $actor->isAdmin()) {
+            throw new DomainException('Hanya Administrator yang diizinkan mengatur profil akses perangkat.');
+        }
+
+        $allowed = [
+            Device::PROFILE_NORMAL,
+            Device::PROFILE_BLOCK_GAME_SOSMED,
+            Device::PROFILE_ONLY_CHAT_GOOGLE,
+        ];
+        if (! in_array($profile, $allowed, true)) {
+            throw new DomainException('Profil akses yang dipilih tidak valid.');
+        }
+
+        if ($device->is_protected && $profile !== Device::PROFILE_NORMAL) {
+            throw new DomainException("Perangkat {$device->displayName()} masuk daftar proteksi dan tidak dapat dibatasi profil aksesnya.");
+        }
+
+        $router = $device->router;
+        $cleanReason = $profile === Device::PROFILE_NORMAL ? null : (trim((string) $reason) ?: null);
+        $before = [
+            'access_profile' => $device->access_profile ?: Device::PROFILE_NORMAL,
+            'access_profile_reason' => $device->access_profile_reason,
+        ];
+        $after = [
+            'access_profile' => $profile,
+            'access_profile_reason' => $cleanReason,
+        ];
+
+        try {
+            $comment = $cleanReason
+                ? "NetWatch ({$actor->name}): {$cleanReason}"
+                : "NetWatch ({$actor->name}): {$profile}";
+
+            $this->client->setAccessProfileAddress($router, $device->ip_address, $profile, $comment);
+
+            $device->update([
+                'access_profile' => $profile,
+                'access_profile_reason' => $cleanReason,
+            ]);
+
+            $this->audit->record(
+                actor: $actor,
+                action: 'set_access_profile',
+                targetType: 'device',
+                targetLabel: "{$device->displayName()} [{$device->ip_address}]",
+                beforeState: $before,
+                afterState: $after,
+                result: 'success',
+                notes: $cleanReason ?? "Profil akses diubah menjadi {$device->accessProfileLabel()}.",
+            );
+
+            return $device->fresh();
+        } catch (Throwable $e) {
+            $this->audit->record(
+                actor: $actor,
+                action: 'set_access_profile',
+                targetType: 'device',
+                targetLabel: "{$device->displayName()} [{$device->ip_address}]",
+                beforeState: $before,
+                afterState: $after,
+                result: 'failed',
+                notes: $e->getMessage(),
+            );
+
+            throw new DomainException('Gagal menerapkan profil akses ke MikroTik: '.$e->getMessage(), previous: $e);
+        }
+    }
 }

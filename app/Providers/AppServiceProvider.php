@@ -24,6 +24,7 @@ class AppServiceProvider extends ServiceProvider
         Gate::define('manage-alerts', fn (User $user): bool => $user->isAdmin());
         Gate::define('label-devices', fn (User $user): bool => $user->isAdmin());
         Gate::define('limit-bandwidth', fn (User $user): bool => $user->isAdmin());
+        Gate::define('manage-access-profile', fn (User $user): bool => $user->isAdmin());
         Gate::define('unblock-device', fn (User $user): bool => $user->isAdmin());
         Gate::define('block-device', fn (User $user): bool => $user->isAdmin() || $user->isTechnician());
         Gate::define('export-reports', fn (User $user): bool => $user->isAdmin());
