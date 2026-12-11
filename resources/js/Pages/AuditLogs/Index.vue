@@ -3,6 +3,8 @@ import { computed, ref } from 'vue';
 import { Head, router, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Pagination from '@/Components/Pagination.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Download, Lock } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -20,7 +22,18 @@ const result = ref(props.filters.result || '');
 const from = ref(props.filters.from || '');
 const to = ref(props.filters.to || '');
 
+const logsSort = useTableSort(() => props.logs.data, {
+    columns: {
+        created_at: { type: 'date', defaultDirection: 'desc' },
+        actor_name: { type: 'string' },
+        action: { type: 'string' },
+        result: { type: 'string' },
+    },
+});
+const sortedLogs = logsSort.sortedRows;
+
 function applyFilters() {
+    logsSort.resetSort();
     router.get(
         '/audit-logs',
         {
@@ -107,15 +120,15 @@ const exportQuery = computed(() => {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Waktu</th>
-                                <th class="px-4 py-3">Aktor</th>
-                                <th class="px-4 py-3">Aksi &amp; Target</th>
+                                <SortableTh column="created_at" :sorter="logsSort" class="px-4 py-3">Waktu</SortableTh>
+                                <SortableTh column="actor_name" :sorter="logsSort" class="px-4 py-3">Aktor</SortableTh>
+                                <SortableTh column="action" :sorter="logsSort" class="px-4 py-3">Aksi &amp; Target</SortableTh>
                                 <th class="px-4 py-3">Perubahan</th>
-                                <th class="px-4 py-3">Hasil</th>
+                                <SortableTh column="result" :sorter="logsSort" class="px-4 py-3">Hasil</SortableTh>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="log in logs.data" :key="log.id">
+                            <tr v-for="log in sortedLogs" :key="log.id">
                                 <td class="px-4 py-3 text-xs text-slate-500">
                                     <div>{{ log.created_at }}</div>
                                     <div class="font-mono text-[11px] text-slate-400">{{ log.ip_address }}</div>

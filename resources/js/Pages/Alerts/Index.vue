@@ -3,6 +3,8 @@ import { computed, reactive, watch } from 'vue';
 import { Head, router, useForm, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Pagination from '@/Components/Pagination.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Bell, CheckCircle2, Lock, Send } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -15,6 +17,32 @@ const page = usePage();
 const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
 
 const editableRules = reactive(props.rules.map((r) => ({ ...r })));
+
+const rulesSort = useTableSort(() => editableRules, {
+    columns: {
+        name: { type: 'string' },
+        threshold_value: { type: 'number', defaultDirection: 'desc' },
+        duration_minutes: { type: 'number', defaultDirection: 'desc' },
+        cooldown_minutes: { type: 'number', defaultDirection: 'desc' },
+        is_active: { type: 'boolean', defaultDirection: 'desc' },
+    },
+});
+const sortedRules = rulesSort.sortedRows;
+
+const eventsSort = useTableSort(() => props.events.data, {
+    columns: {
+        created_at: { type: 'date', defaultDirection: 'desc' },
+        severity: {
+            getter: (e) => (e.event_type === 'resolved' ? 0 : e.severity === 'critical' ? 2 : 1),
+            type: 'number',
+            defaultDirection: 'desc',
+        },
+        title: { type: 'string' },
+        current_value: { type: 'auto', defaultDirection: 'desc' },
+        telegram_status: { type: 'string' },
+    },
+});
+const sortedEvents = eventsSort.sortedRows;
 
 watch(
     () => props.rules,
@@ -202,16 +230,16 @@ const unitForMetric = {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Aturan</th>
-                                <th class="px-4 py-3">Ambang Batas</th>
-                                <th class="px-4 py-3">Durasi (mnt)</th>
-                                <th class="px-4 py-3">Cooldown (mnt)</th>
-                                <th class="px-4 py-3">Status</th>
+                                <SortableTh column="name" :sorter="rulesSort" class="px-4 py-3">Aturan</SortableTh>
+                                <SortableTh column="threshold_value" :sorter="rulesSort" class="px-4 py-3">Ambang Batas</SortableTh>
+                                <SortableTh column="duration_minutes" :sorter="rulesSort" class="px-4 py-3">Durasi (mnt)</SortableTh>
+                                <SortableTh column="cooldown_minutes" :sorter="rulesSort" class="px-4 py-3">Cooldown (mnt)</SortableTh>
+                                <SortableTh column="is_active" :sorter="rulesSort" class="px-4 py-3">Status</SortableTh>
                                 <th v-if="isAdmin" class="px-4 py-3 text-right">Simpan</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="rule in editableRules" :key="rule.id">
+                            <tr v-for="rule in sortedRules" :key="rule.id">
                                 <td class="px-4 py-3">
                                     <div class="flex flex-wrap items-center gap-1.5 font-semibold">
                                         <span>{{ rule.name }}</span>
@@ -286,15 +314,15 @@ const unitForMetric = {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Waktu</th>
-                                <th class="px-4 py-3">Tipe</th>
-                                <th class="px-4 py-3">Peringatan</th>
-                                <th class="px-4 py-3">Nilai</th>
-                                <th class="px-4 py-3">Status Telegram</th>
+                                <SortableTh column="created_at" :sorter="eventsSort" class="px-4 py-3">Waktu</SortableTh>
+                                <SortableTh column="severity" :sorter="eventsSort" class="px-4 py-3">Tipe</SortableTh>
+                                <SortableTh column="title" :sorter="eventsSort" class="px-4 py-3">Peringatan</SortableTh>
+                                <SortableTh column="current_value" :sorter="eventsSort" class="px-4 py-3">Nilai</SortableTh>
+                                <SortableTh column="telegram_status" :sorter="eventsSort" class="px-4 py-3">Status Telegram</SortableTh>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="e in events.data" :key="e.id">
+                            <tr v-for="e in sortedEvents" :key="e.id">
                                 <td class="px-4 py-3 text-xs text-slate-500">{{ e.created_at }}</td>
                                 <td class="px-4 py-3">
                                     <span

@@ -3,6 +3,8 @@ import { computed, ref } from 'vue';
 import { Head, router, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import BarChart from '@/Components/BarChart.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { FileSpreadsheet, FileText } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -34,6 +36,17 @@ const exportParams = computed(() => {
     }
     return p.toString();
 });
+
+const topUsersSort = useTableSort(() => props.report?.top_users ?? [], {
+    columns: {
+        name: { type: 'string' },
+        download_bytes: { type: 'number', defaultDirection: 'desc' },
+        upload_bytes: { type: 'number', defaultDirection: 'desc' },
+        total_bytes: { type: 'number', defaultDirection: 'desc' },
+        percent: { type: 'number', defaultDirection: 'desc' },
+    },
+});
+const sortedTopUsers = topUsersSort.sortedRows;
 
 const hourlyDatasets = computed(() => {
     const pattern = props.report?.hourly_pattern || [];
@@ -176,15 +189,15 @@ const hourlyDatasets = computed(() => {
                             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50">
                                 <tr>
                                     <th class="px-4 py-2.5">#</th>
-                                    <th class="px-4 py-2.5">Perangkat</th>
-                                    <th class="px-4 py-2.5">Download</th>
-                                    <th class="px-4 py-2.5">Upload</th>
-                                    <th class="px-4 py-2.5">Total</th>
-                                    <th class="px-4 py-2.5">Porsi</th>
+                                    <SortableTh column="name" :sorter="topUsersSort" class="px-4 py-2.5">Perangkat</SortableTh>
+                                    <SortableTh column="download_bytes" :sorter="topUsersSort" class="px-4 py-2.5">Download</SortableTh>
+                                    <SortableTh column="upload_bytes" :sorter="topUsersSort" class="px-4 py-2.5">Upload</SortableTh>
+                                    <SortableTh column="total_bytes" :sorter="topUsersSort" class="px-4 py-2.5">Total</SortableTh>
+                                    <SortableTh column="percent" :sorter="topUsersSort" class="px-4 py-2.5">Porsi</SortableTh>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <tr v-for="(u, idx) in report.top_users" :key="u.device_id">
+                                <tr v-for="(u, idx) in sortedTopUsers" :key="u.device_id">
                                     <td class="px-4 py-2.5 text-slate-400">{{ idx + 1 }}</td>
                                     <td class="px-4 py-2.5">
                                         <div class="font-semibold">{{ u.name }}</div>

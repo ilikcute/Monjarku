@@ -5,6 +5,8 @@ import AppLayout from '@/Layouts/AppLayout.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import InfoTooltip from '@/Components/InfoTooltip.vue';
 import Pagination from '@/Components/Pagination.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Ban, Gauge, Globe, Info, Search, ShieldAlert } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -27,6 +29,22 @@ const status = ref(props.filters.status || 'all');
 
 const modalMode = ref(null);
 const modalDevice = ref(null);
+
+const activitiesSort = useTableSort(() => props.activities.data, {
+    columns: {
+        device_name: { type: 'string' },
+        domain: { type: 'string' },
+        category_name: { type: 'string' },
+        total_bytes: { type: 'number', defaultDirection: 'desc' },
+        started_at_ts: { type: 'number', defaultDirection: 'desc' },
+        status: {
+            getter: (a) => (a.status === 'active' ? 1 : 0),
+            type: 'number',
+            defaultDirection: 'desc',
+        },
+    },
+});
+const sortedActivities = activitiesSort.sortedRows;
 
 function basePath() {
     return props.selectedDevice ? `/activities/device/${props.selectedDevice.id}` : '/activities';
@@ -142,17 +160,17 @@ function switchDevice(e) {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Perangkat</th>
-                                <th class="px-4 py-3">Domain / Layanan</th>
-                                <th class="px-4 py-3">Kategori</th>
-                                <th class="px-4 py-3">Bandwidth (↓ / ↑ / Total)</th>
-                                <th class="px-4 py-3">Mulai Sejak &amp; Durasi</th>
-                                <th class="px-4 py-3">Status</th>
+                                <SortableTh column="device_name" :sorter="activitiesSort" class="px-4 py-3">Perangkat</SortableTh>
+                                <SortableTh column="domain" :sorter="activitiesSort" class="px-4 py-3">Domain / Layanan</SortableTh>
+                                <SortableTh column="category_name" :sorter="activitiesSort" class="px-4 py-3">Kategori</SortableTh>
+                                <SortableTh column="total_bytes" :sorter="activitiesSort" class="px-4 py-3">Bandwidth (↓ / ↑ / Total)</SortableTh>
+                                <SortableTh column="started_at_ts" :sorter="activitiesSort" class="px-4 py-3">Mulai Sejak &amp; Durasi</SortableTh>
+                                <SortableTh column="status" :sorter="activitiesSort" class="px-4 py-3">Status</SortableTh>
                                 <th class="px-4 py-3 text-right">Aksi</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="a in activities.data" :key="a.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <tr v-for="a in sortedActivities" :key="a.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                 <td class="px-4 py-3">
                                     <div class="flex flex-wrap items-center gap-1.5">
                                         <Link :href="`/activities/device/${a.device_id}`" class="font-semibold text-blue-600 hover:underline dark:text-blue-400">

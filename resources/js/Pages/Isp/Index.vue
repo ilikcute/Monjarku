@@ -4,6 +4,8 @@ import { Head } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import BarChart from '@/Components/BarChart.vue';
 import InfoTooltip from '@/Components/InfoTooltip.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Activity, AlertCircle, CheckCircle2 } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -12,6 +14,16 @@ const props = defineProps({
     chart: { type: Object, default: () => ({ labels: [], latency: [], packet_loss: [] }) },
     outages: { type: Array, default: () => [] },
 });
+
+const outagesSort = useTableSort(() => props.outages, {
+    columns: {
+        checked_at: { type: 'date', defaultDirection: 'desc' },
+        target: { type: 'ip' },
+        packet_loss_percent: { type: 'number', defaultDirection: 'desc' },
+        consecutive_failures: { type: 'number', defaultDirection: 'desc' },
+    },
+});
+const sortedOutages = outagesSort.sortedRows;
 
 const latencyDatasets = computed(() => [
     {
@@ -112,14 +124,14 @@ const latencyDatasets = computed(() => [
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Waktu Kejadian</th>
-                                <th class="px-4 py-3">Target Ping</th>
-                                <th class="px-4 py-3">Packet Loss</th>
-                                <th class="px-4 py-3">Gagal Berturut-turut</th>
+                                <SortableTh column="checked_at" :sorter="outagesSort" class="px-4 py-3">Waktu Kejadian</SortableTh>
+                                <SortableTh column="target" :sorter="outagesSort" class="px-4 py-3">Target Ping</SortableTh>
+                                <SortableTh column="packet_loss_percent" :sorter="outagesSort" class="px-4 py-3">Packet Loss</SortableTh>
+                                <SortableTh column="consecutive_failures" :sorter="outagesSort" class="px-4 py-3">Gagal Berturut-turut</SortableTh>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="o in outages" :key="o.id">
+                            <tr v-for="o in sortedOutages" :key="o.id">
                                 <td class="px-4 py-3 font-medium">{{ o.checked_at }}</td>
                                 <td class="px-4 py-3 font-mono text-xs">{{ o.target }}</td>
                                 <td class="px-4 py-3 font-semibold text-rose-600 dark:text-rose-400">{{ o.packet_loss_percent }}%</td>

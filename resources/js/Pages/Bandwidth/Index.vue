@@ -5,6 +5,8 @@ import AppLayout from '@/Layouts/AppLayout.vue';
 import BarChart from '@/Components/BarChart.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import InfoTooltip from '@/Components/InfoTooltip.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Ban, ChevronRight, Eye, Gauge, Info, Plus, ShieldAlert, Trash2 } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -37,6 +39,39 @@ watch(
 );
 
 const selectedCategory = computed(() => props.categoryUsage.find((c) => c.id === selectedCategoryId.value) || null);
+
+const topUsersSort = useTableSort(() => props.topUsers, {
+    columns: {
+        name: { type: 'string' },
+        download_value: { type: 'number', defaultDirection: 'desc' },
+        upload_value: { type: 'number', defaultDirection: 'desc' },
+        total_value: { type: 'number', defaultDirection: 'desc' },
+        percent: { type: 'number', defaultDirection: 'desc' },
+    },
+});
+const sortedTopUsers = topUsersSort.sortedRows;
+
+const catDevicesSort = useTableSort(() => selectedCategory.value?.devices ?? [], {
+    columns: {
+        name: { type: 'string' },
+        domains: { getter: (d) => d.domains?.[0] || '', type: 'string' },
+        download_bytes: { type: 'number', defaultDirection: 'desc' },
+        total_bytes: { type: 'number', defaultDirection: 'desc' },
+        last_seen_at: { type: 'date', defaultDirection: 'desc' },
+    },
+});
+const sortedCategoryDevices = catDevicesSort.sortedRows;
+
+const bypassSort = useTableSort(() => props.dnsBypassEvents, {
+    columns: {
+        device_name: { type: 'string' },
+        bypass_label: { type: 'string' },
+        target_info: { type: 'auto' },
+        hit_count: { type: 'number', defaultDirection: 'desc' },
+        last_detected_at: { type: 'date', defaultDirection: 'desc' },
+    },
+});
+const sortedBypassEvents = bypassSort.sortedRows;
 
 const categoryForm = useForm({
     name: '',
@@ -177,16 +212,16 @@ function deleteCategory(cat) {
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
                                 <th class="px-4 py-3">#</th>
-                                <th class="px-4 py-3">Perangkat / User</th>
-                                <th class="px-4 py-3">Download</th>
-                                <th class="px-4 py-3">Upload</th>
-                                <th class="px-4 py-3">Total</th>
-                                <th class="px-4 py-3">Porsi</th>
+                                <SortableTh column="name" :sorter="topUsersSort" class="px-4 py-3">Perangkat / User</SortableTh>
+                                <SortableTh column="download_value" :sorter="topUsersSort" class="px-4 py-3">Download</SortableTh>
+                                <SortableTh column="upload_value" :sorter="topUsersSort" class="px-4 py-3">Upload</SortableTh>
+                                <SortableTh column="total_value" :sorter="topUsersSort" class="px-4 py-3">Total</SortableTh>
+                                <SortableTh column="percent" :sorter="topUsersSort" class="px-4 py-3">Porsi</SortableTh>
                                 <th class="px-4 py-3 text-right">Aksi Cepat</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="(u, idx) in topUsers" :key="u.device_id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <tr v-for="(u, idx) in sortedTopUsers" :key="u.device_id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                 <td class="px-4 py-3 font-semibold text-slate-400">{{ idx + 1 }}</td>
                                 <td class="px-4 py-3">
                                     <div class="flex flex-wrap items-center gap-1.5 font-semibold">
@@ -354,16 +389,16 @@ function deleteCategory(cat) {
                         <table class="w-full text-left text-sm">
                             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                                 <tr>
-                                    <th class="px-4 py-3">Perangkat &amp; IP</th>
-                                    <th class="px-4 py-3">Domain Diakses</th>
-                                    <th class="px-4 py-3">Download / Upload</th>
-                                    <th class="px-4 py-3">Total &amp; Porsi</th>
-                                    <th class="px-4 py-3">Terakhir Akses</th>
+                                    <SortableTh column="name" :sorter="catDevicesSort" class="px-4 py-3">Perangkat &amp; IP</SortableTh>
+                                    <SortableTh column="domains" :sorter="catDevicesSort" class="px-4 py-3">Domain Diakses</SortableTh>
+                                    <SortableTh column="download_bytes" :sorter="catDevicesSort" class="px-4 py-3">Download / Upload</SortableTh>
+                                    <SortableTh column="total_bytes" :sorter="catDevicesSort" class="px-4 py-3">Total &amp; Porsi</SortableTh>
+                                    <SortableTh column="last_seen_at" :sorter="catDevicesSort" class="px-4 py-3">Terakhir Akses</SortableTh>
                                     <th class="px-4 py-3 text-right">Aksi Cepat</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <tr v-for="dev in selectedCategory.devices" :key="dev.device_id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                <tr v-for="dev in sortedCategoryDevices" :key="dev.device_id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                     <td class="px-4 py-3">
                                         <div class="flex flex-wrap items-center gap-1.5 font-semibold">
                                             <span>{{ dev.name }}</span>
@@ -530,15 +565,15 @@ function deleteCategory(cat) {
                         <table class="w-full text-left text-sm">
                             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                                 <tr>
-                                    <th class="px-4 py-3">Perangkat</th>
-                                    <th class="px-4 py-3">Jenis Bypass</th>
-                                    <th class="px-4 py-3">Target</th>
-                                    <th class="px-4 py-3">Jumlah Hit</th>
-                                    <th class="px-4 py-3">Terakhir Terdeteksi</th>
+                                    <SortableTh column="device_name" :sorter="bypassSort" class="px-4 py-3">Perangkat</SortableTh>
+                                    <SortableTh column="bypass_label" :sorter="bypassSort" class="px-4 py-3">Jenis Bypass</SortableTh>
+                                    <SortableTh column="target_info" :sorter="bypassSort" class="px-4 py-3">Target</SortableTh>
+                                    <SortableTh column="hit_count" :sorter="bypassSort" class="px-4 py-3">Jumlah Hit</SortableTh>
+                                    <SortableTh column="last_detected_at" :sorter="bypassSort" class="px-4 py-3">Terakhir Terdeteksi</SortableTh>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <tr v-for="e in dnsBypassEvents" :key="e.id">
+                                <tr v-for="e in sortedBypassEvents" :key="e.id">
                                     <td class="px-4 py-3">
                                         <div class="font-semibold">{{ e.device_name }}</div>
                                         <div class="font-mono text-xs text-slate-500">{{ e.source_ip }}</div>

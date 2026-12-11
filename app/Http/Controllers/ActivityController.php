@@ -107,6 +107,7 @@ class ActivityController extends Controller
                     'is_dns_unmonitored' => $a->is_dns_unmonitored,
                     'category_name' => $a->serviceCategory?->name ?? 'Lainnya',
                     'category_color' => $a->serviceCategory?->color ?? '#64748b',
+                    'total_bytes' => $a->rx_bytes + $a->tx_bytes,
                     'download_formatted' => $this->calculator->formatBytes($a->rx_bytes),
                     'upload_formatted' => $this->calculator->formatBytes($a->tx_bytes),
                     'total_formatted' => $this->calculator->formatBytes($a->rx_bytes + $a->tx_bytes),
@@ -114,6 +115,8 @@ class ActivityController extends Controller
                         ? $this->calculator->formatRate($a->rx_bps + $a->tx_bps)
                         : '-',
                     'started_at' => $a->started_at->timezone($tz)->format('H:i, d M'),
+                    'started_at_ts' => $a->started_at->getTimestamp(),
+                    'duration_seconds' => $durationSec,
                     'duration_formatted' => $this->formatDuration($durationSec),
                     'status' => $a->status,
                 ];

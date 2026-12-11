@@ -2,11 +2,24 @@
 import { ref } from 'vue';
 import { Head, router, useForm } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Pencil, Plus, Trash2, X } from 'lucide-vue-next';
 
-defineProps({
+const props = defineProps({
     users: { type: Array, default: () => [] },
 });
+
+const usersSort = useTableSort(() => props.users, {
+    columns: {
+        name: { type: 'string' },
+        email: { type: 'string' },
+        role: { type: 'string' },
+        is_active: { type: 'boolean', defaultDirection: 'desc' },
+        last_login_at: { type: 'date', defaultDirection: 'desc' },
+    },
+});
+const sortedUsers = usersSort.sortedRows;
 
 const modalOpen = ref(false);
 const editingUser = ref(null);
@@ -87,16 +100,16 @@ function deleteUser(u) {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Nama &amp; Username</th>
-                                <th class="px-4 py-3">Email</th>
-                                <th class="px-4 py-3">Peran</th>
-                                <th class="px-4 py-3">Status</th>
-                                <th class="px-4 py-3">Login Terakhir</th>
+                                <SortableTh column="name" :sorter="usersSort" class="px-4 py-3">Nama &amp; Username</SortableTh>
+                                <SortableTh column="email" :sorter="usersSort" class="px-4 py-3">Email</SortableTh>
+                                <SortableTh column="role" :sorter="usersSort" class="px-4 py-3">Peran</SortableTh>
+                                <SortableTh column="is_active" :sorter="usersSort" class="px-4 py-3">Status</SortableTh>
+                                <SortableTh column="last_login_at" :sorter="usersSort" class="px-4 py-3">Login Terakhir</SortableTh>
                                 <th class="px-4 py-3 text-right">Aksi</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="u in users" :key="u.id">
+                            <tr v-for="u in sortedUsers" :key="u.id">
                                 <td class="px-4 py-3">
                                     <div class="font-semibold">{{ u.name }}</div>
                                     <div class="font-mono text-xs text-slate-400">@{{ u.username }}</div>

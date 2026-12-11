@@ -4,6 +4,8 @@ import { Head, Link, router, useForm, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import Pagination from '@/Components/Pagination.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { Ban, CheckCircle, Eye, Gauge, Pencil, Search, Shield, ShieldAlert, Trash2, X } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -29,7 +31,24 @@ const editForm = useForm({
     is_protected: false,
 });
 
+const devicesSort = useTableSort(() => props.devices.data, {
+    columns: {
+        display_name: { type: 'string' },
+        ip_address: { type: 'ip' },
+        is_online: { type: 'boolean', defaultDirection: 'desc' },
+        total_bps: { type: 'number', defaultDirection: 'desc' },
+        control: {
+            getter: (d) => (d.is_blocked ? 2 : d.bandwidth_limit_down ? 1 : 0),
+            type: 'number',
+            defaultDirection: 'desc',
+        },
+        last_seen_at: { type: 'date', defaultDirection: 'desc' },
+    },
+});
+const sortedDevices = devicesSort.sortedRows;
+
 function applyFilters() {
+    devicesSort.resetSort();
     router.get(
         '/devices',
         { search: search.value, status: status.value, sort: sort.value },
@@ -122,17 +141,17 @@ function unblock(device) {
                     <table class="w-full text-left text-sm">
                         <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
                             <tr>
-                                <th class="px-4 py-3">Perangkat / Label</th>
-                                <th class="px-4 py-3">IP &amp; MAC</th>
-                                <th class="px-4 py-3">Status</th>
-                                <th class="px-4 py-3">Traffic Saat Ini</th>
-                                <th class="px-4 py-3">Limit / Blokir</th>
-                                <th class="px-4 py-3">Terakhir Terlihat</th>
+                                <SortableTh column="display_name" :sorter="devicesSort" class="px-4 py-3">Perangkat / Label</SortableTh>
+                                <SortableTh column="ip_address" :sorter="devicesSort" class="px-4 py-3">IP &amp; MAC</SortableTh>
+                                <SortableTh column="is_online" :sorter="devicesSort" class="px-4 py-3">Status</SortableTh>
+                                <SortableTh column="total_bps" :sorter="devicesSort" class="px-4 py-3">Traffic Saat Ini</SortableTh>
+                                <SortableTh column="control" :sorter="devicesSort" class="px-4 py-3">Limit / Blokir</SortableTh>
+                                <SortableTh column="last_seen_at" :sorter="devicesSort" class="px-4 py-3">Terakhir Terlihat</SortableTh>
                                 <th class="px-4 py-3 text-right">Aksi</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                            <tr v-for="d in devices.data" :key="d.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <tr v-for="d in sortedDevices" :key="d.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                 <td class="px-4 py-3">
                                     <div class="flex flex-wrap items-center gap-1.5 font-semibold">
                                         <span>{{ d.display_name }}</span>
