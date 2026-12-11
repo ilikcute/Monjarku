@@ -5,6 +5,8 @@ import AppLayout from '@/Layouts/AppLayout.vue';
 import TrafficChart from '@/Components/TrafficChart.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import InfoTooltip from '@/Components/InfoTooltip.vue';
+import SortableTh from '@/Components/SortableTh.vue';
+import { useTableSort } from '@/composables/useTableSort';
 import { useUiStore } from '@/stores/ui';
 import {
     Activity,
@@ -18,10 +20,12 @@ import {
     Eye,
     Gauge,
     Laptop,
+    LayoutGrid,
     Pause,
     Play,
     RefreshCw,
     Router as RouterIcon,
+    Rows3,
     ShieldAlert,
 } from 'lucide-vue-next';
 
@@ -38,16 +42,32 @@ const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
 const data = ref(props.initialData);
 const activeRange = ref(props.selectedRange);
 const activeInterface = ref(props.selectedInterface || props.initialData?.active_interface);
+const routerInterfaces = ref({});
+const multiChartLayout = ref('grid');
 const refreshing = ref(false);
 const modalMode = ref(null);
 const modalDevice = ref(null);
 let timerId = null;
+
+function syncRouterInterfaces(payload) {
+    const nextMap = { ...routerInterfaces.value };
+    for (const r of payload?.routers_overview || []) {
+        if (!nextMap[r.id] && r.active_interface) {
+            nextMap[r.id] = r.active_interface;
+        }
+    }
+    routerInterfaces.value = nextMap;
+}
+
+syncRouterInterfaces(props.initialData);
 
 watch(
     () => props.initialData,
     (next) => {
         data.value = next;
         activeInterface.value = next?.active_interface || null;
+        routerInterfaces.value = {};
+        syncRouterInterfaces(next);
     }
 );
 
@@ -70,6 +90,11 @@ async function fetchMetrics() {
             range: activeRange.value,
             interface: activeInterface.value || '',
         });
+        for (const [routerId, iface] of Object.entries(routerInterfaces.value)) {
+            if (iface) {
+                params.set(`router_interfaces[${routerId}]`, iface);
+            }
+        }
         const res = await fetch(`/api/dashboard/metrics?${params.toString()}`, {
             headers: { Accept: 'application/json' },
         });
@@ -77,6 +102,7 @@ async function fetchMetrics() {
             const json = await res.json();
             if (json.data) {
                 data.value = json.data;
+                syncRouterInterfaces(json.data);
             }
         }
     } catch {
@@ -103,6 +129,14 @@ function changeInterface(e) {
     fetchMetrics();
 }
 
+function changeRouterInterface(routerId, iface) {
+    routerInterfaces.value = {
+        ...routerInterfaces.value,
+        [routerId]: iface,
+    };
+    fetchMetrics();
+}
+
 function openControl(mode, userRow) {
     modalMode.value = mode;
     modalDevice.value = userRow;
@@ -111,6 +145,16 @@ function openControl(mode, userRow) {
 onMounted(restartTimer);
 watch(() => [ui.autoRefreshEnabled, ui.refreshIntervalSeconds], restartTimer);
 onBeforeUnmount(() => timerId && clearInterval(timerId));
+
+const topUsersSort = useTableSort(() => data.value?.top_users ?? [], {
+    columns: {
+        name: { type: 'string' },
+        download_bps: { type: 'number', defaultDirection: 'desc' },
+        upload_bps: { type: 'number', defaultDirection: 'desc' },
+        percent: { type: 'number', defaultDirection: 'desc' },
+    },
+});
+const sortedTopUsers = topUsersSort.sortedRows;
 
 const statusClasses = computed(() => {
     const s = data.value?.health?.status;
@@ -195,21 +239,80 @@ const statusClasses = computed(() => {
                 </div>
             </div>
 
-            <!-- Simultaneous Multi-MikroTik Overview Grid -->
-            <div v-if="data.is_multi_mode && data.routers_overview?.length > 1" class="space-y-3">
-                <div class="flex items-center justify-between">
+            <!-- Simultaneous Multi-MikroTik Overview & Live Realtime Charts Grid -->
+            <div v-if="data.is_multi_mode && data.routers_overview?.length > 1" class="space-y-4">
+                <div class="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
                     <div>
                         <h2 class="flex items-center gap-2 text-base font-semibold">
                             <RouterIcon class="h-4 w-4 text-blue-600" />
-                            <span>Pantauan Semua MikroTik Bersamaan ({{ data.routers_overview.length }} Router)</span>
+                            <span>Pantauan &amp; Grafik Realtime Semua MikroTik ({{ data.routers_overview.length }} Router)</span>
                         </h2>
                         <p class="text-xs text-slate-500 dark:text-slate-400">
-                            Klik <strong>Fokus Router</strong> pada salah satu kartu atau gunakan pemilih di kanan atas untuk melihat detail khusus 1 MikroTik.
+                            Grafik traffic seluruh router aktif ditampilkan bersamaan secara realtime. Pilih rentang waktu untuk memperbarui semua grafik sekaligus.
                         </p>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                        <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                            <button
+                                v-for="r in ranges"
+                                :key="r.id"
+                                type="button"
+                                :class="[
+                                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                    activeRange === r.id
+                                        ? 'bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-blue-300'
+                                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                                ]"
+                                @click="changeRange(r.id)"
+                            >
+                                {{ r.label }}
+                            </button>
+                        </div>
+
+                        <div
+                            class="hidden rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800 xl:inline-flex"
+                            role="group"
+                            aria-label="Mode tampilan grafik multi-router"
+                        >
+                            <button
+                                type="button"
+                                :class="[
+                                    'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors',
+                                    multiChartLayout === 'grid'
+                                        ? 'bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-blue-300'
+                                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                                ]"
+                                title="Tampilan sejajar 3 kolom"
+                                @click="multiChartLayout = 'grid'"
+                            >
+                                <LayoutGrid class="h-3.5 w-3.5" />
+                                <span>Grid</span>
+                            </button>
+                            <button
+                                type="button"
+                                :class="[
+                                    'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors',
+                                    multiChartLayout === 'wide'
+                                        ? 'bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-blue-300'
+                                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                                ]"
+                                title="Tampilan lebar bertumpuk"
+                                @click="multiChartLayout = 'wide'"
+                            >
+                                <Rows3 class="h-3.5 w-3.5" />
+                                <span>Lebar</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                <div
+                    :class="[
+                        'grid gap-4',
+                        multiChartLayout === 'wide' ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-3',
+                    ]"
+                >
                     <div
                         v-for="r in data.routers_overview"
                         :key="r.id"
@@ -218,23 +321,33 @@ const statusClasses = computed(() => {
                         <div>
                             <div class="flex items-start justify-between gap-2">
                                 <div class="min-w-0">
-                                    <div class="truncate text-sm font-bold">{{ r.name }}</div>
+                                    <div class="flex items-center gap-2">
+                                        <span class="truncate text-sm font-bold">{{ r.name }}</span>
+                                        <span
+                                            :class="[
+                                                'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase',
+                                                r.status !== 'online' || r.health_status === 'kritis'
+                                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                                    : r.health_status === 'waspada'
+                                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                                                      : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
+                                            ]"
+                                        >
+                                            {{ r.status === 'online' ? r.health_status : 'Offline' }}
+                                        </span>
+                                    </div>
                                     <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                                         {{ r.host }} • {{ r.routeros_version }}
                                     </div>
                                 </div>
-                                <span
-                                    :class="[
-                                        'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase',
-                                        r.status !== 'online' || r.health_status === 'kritis'
-                                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
-                                            : r.health_status === 'waspada'
-                                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
-                                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
-                                    ]"
+                                <button
+                                    type="button"
+                                    class="inline-flex shrink-0 items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                                    @click="focusRouter(r.id)"
                                 >
-                                    {{ r.status === 'online' ? r.health_status : 'Offline' }}
-                                </span>
+                                    <span>Fokus</span>
+                                    <ArrowRight class="h-3 w-3" />
+                                </button>
                             </div>
 
                             <div class="mt-3 grid grid-cols-2 gap-2.5 rounded-lg bg-slate-50 p-2.5 text-xs dark:bg-slate-800/60">
@@ -256,14 +369,54 @@ const statusClasses = computed(() => {
                                 </div>
                             </div>
 
-                            <div class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                            <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
                                 <div
                                     :class="[
-                                        'h-full rounded-full',
+                                        'h-full rounded-full transition-all',
                                         r.wan_utilization_percent >= 85 ? 'bg-rose-500' : r.wan_utilization_percent >= 65 ? 'bg-amber-500' : 'bg-blue-600',
                                     ]"
                                     :style="{ width: `${Math.min(100, r.wan_utilization_percent)}%` }"
                                 />
+                            </div>
+
+                            <!-- Inline Realtime Traffic Chart for this Router -->
+                            <div class="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                                <div class="mb-2 flex items-center justify-between gap-2">
+                                    <span class="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                        Grafik Traffic ({{ r.chart?.unit || 'Mbps' }})
+                                    </span>
+                                    <select
+                                        v-if="r.interfaces?.length"
+                                        :value="routerInterfaces[r.id] || r.active_interface"
+                                        class="max-w-44 truncate rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                        :aria-label="`Pilih interface grafik ${r.name}`"
+                                        @change="changeRouterInterface(r.id, $event.target.value)"
+                                    >
+                                        <option v-for="iface in r.interfaces" :key="iface.value" :value="iface.value">
+                                            {{ iface.label }}
+                                        </option>
+                                    </select>
+                                </div>
+
+                                <TrafficChart
+                                    v-if="r.chart?.labels?.length > 0"
+                                    :labels="r.chart.labels"
+                                    :rx-bps="r.chart.rx_bps"
+                                    :tx-bps="r.chart.tx_bps"
+                                    :unit="r.chart.unit"
+                                    :divisor="r.chart.divisor"
+                                    :height-class="multiChartLayout === 'wide' ? 'h-64' : 'h-52'"
+                                    :compact="multiChartLayout === 'grid'"
+                                />
+                                <div
+                                    v-else
+                                    :class="[
+                                        'flex items-center justify-center rounded-lg border border-dashed border-slate-200 text-xs text-slate-400 dark:border-slate-800',
+                                        multiChartLayout === 'wide' ? 'h-64' : 'h-52',
+                                    ]"
+                                >
+                                    Belum ada data grafik pada rentang ini.
+                                </div>
                             </div>
                         </div>
 
@@ -271,14 +424,9 @@ const statusClasses = computed(() => {
                             <span class="text-slate-500 dark:text-slate-400">
                                 <strong class="text-slate-800 dark:text-slate-200">{{ r.devices_online }}</strong>/{{ r.devices_total }} perangkat online
                             </span>
-                            <button
-                                type="button"
-                                class="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline dark:text-blue-400"
-                                @click="focusRouter(r.id)"
-                            >
-                                <span>Fokus Router</span>
-                                <ArrowRight class="h-3.5 w-3.5" />
-                            </button>
+                            <span class="text-[11px] text-slate-400">
+                                Kapasitas {{ r.wan_capacity_mbps }} Mbps
+                            </span>
                         </div>
                     </div>
                 </div>
@@ -412,8 +560,8 @@ const statusClasses = computed(() => {
                 </div>
             </div>
 
-            <!-- Grafik Traffic Interface (FR-05) -->
-            <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <!-- Grafik Traffic Interface (Single-Router Focus Mode, FR-05) -->
+            <div v-if="!data.is_multi_mode || (data.routers_overview?.length || 0) <= 1" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <div class="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                     <div>
                         <h2 class="text-base font-semibold">Grafik Traffic Interface</h2>
@@ -478,15 +626,15 @@ const statusClasses = computed(() => {
                         <table class="w-full text-left text-sm">
                             <thead class="border-b border-slate-200 text-xs text-slate-500 uppercase dark:border-slate-800 dark:text-slate-400">
                                 <tr>
-                                    <th class="pb-2.5 pr-3">Perangkat</th>
-                                    <th class="pb-2.5 pr-3">Download</th>
-                                    <th class="pb-2.5 pr-3">Upload</th>
-                                    <th class="pb-2.5 pr-3">Porsi</th>
+                                    <SortableTh column="name" :sorter="topUsersSort" class="pb-2.5 pr-3">Perangkat</SortableTh>
+                                    <SortableTh column="download_bps" :sorter="topUsersSort" class="pb-2.5 pr-3">Download</SortableTh>
+                                    <SortableTh column="upload_bps" :sorter="topUsersSort" class="pb-2.5 pr-3">Upload</SortableTh>
+                                    <SortableTh column="percent" :sorter="topUsersSort" class="pb-2.5 pr-3">Porsi</SortableTh>
                                     <th class="pb-2.5 text-right">Aksi Cepat</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                                <tr v-for="u in data.top_users" :key="u.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                <tr v-for="u in sortedTopUsers" :key="u.id" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                     <td class="py-3 pr-3">
                                         <div class="flex flex-wrap items-center gap-1.5 font-medium">
                                             <span>{{ u.name }}</span>

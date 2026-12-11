@@ -19,6 +19,8 @@ use Inertia\Response;
 
 class DashboardController extends Controller
 {
+    public const ALL_WAN_INTERFACE = '__all_wan__';
+
     public function __construct(
         private readonly BandwidthCalculator $calculator,
         private readonly ActiveRouterResolver $routerResolver,
@@ -29,9 +31,10 @@ class DashboardController extends Controller
         $routers = $this->routerResolver->resolveRouters($request);
         $range = $this->sanitizeRange((string) $request->query('range', 'live'));
         $interface = $request->query('interface') ? (string) $request->query('interface') : null;
+        $routerInterfaces = $this->extractRouterInterfaces($request);
 
         return Inertia::render('Dashboard/Index', [
-            'initialData' => $routers->isNotEmpty() ? $this->buildPayload($routers, $interface, $range) : null,
+            'initialData' => $routers->isNotEmpty() ? $this->buildPayload($routers, $interface, $range, $routerInterfaces) : null,
             'selectedRange' => $range,
             'selectedInterface' => $interface,
         ]);
@@ -46,9 +49,10 @@ class DashboardController extends Controller
 
         $range = $this->sanitizeRange((string) $request->query('range', 'live'));
         $interface = $request->query('interface') ? (string) $request->query('interface') : null;
+        $routerInterfaces = $this->extractRouterInterfaces($request);
 
         return response()->json([
-            'data' => $this->buildPayload($routers, $interface, $range),
+            'data' => $this->buildPayload($routers, $interface, $range, $routerInterfaces),
         ]);
     }
 
@@ -56,9 +60,10 @@ class DashboardController extends Controller
      * Build dashboard payload for either 1 selected router or all active routers simultaneously.
      *
      * @param  Collection<int, Router>  $routers
+     * @param  array<int, string>  $routerInterfaces
      * @return array<string, mixed>
      */
-    private function buildPayload(Collection $routers, ?string $requestedInterface, string $range): array
+    private function buildPayload(Collection $routers, ?string $requestedInterface, string $range, array $routerInterfaces = []): array
     {
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
         $isMulti = $routers->count() > 1;
@@ -89,7 +94,29 @@ class DashboardController extends Controller
                 array_filter($router->monitored_interfaces ?: [], fn (string $i) => ! str_contains($i, ','))
             )));
 
+            $routerIfaceOptions = [];
+            if (count($wanInterfaces) > 1) {
+                $routerIfaceOptions[] = [
+                    'value' => self::ALL_WAN_INTERFACE,
+                    'label' => 'Total Semua WAN ('.count($wanInterfaces).' Port)',
+                ];
+
+                if (! $isMulti) {
+                    $interfaceOptions[self::ALL_WAN_INTERFACE] = [
+                        'value' => self::ALL_WAN_INTERFACE,
+                        'label' => 'Total Semua WAN ('.count($wanInterfaces).' Port)',
+                        'router_id' => $router->id,
+                        'interface' => self::ALL_WAN_INTERFACE,
+                    ];
+                }
+            }
+
             foreach ($monitored as $iface) {
+                $routerIfaceOptions[] = [
+                    'value' => $iface,
+                    'label' => $iface,
+                ];
+
                 $key = $isMulti ? "{$router->id}::{$iface}" : $iface;
                 $interfaceOptions[$key] = [
                     'value' => $key,
@@ -98,6 +125,15 @@ class DashboardController extends Controller
                     'interface' => $iface,
                 ];
             }
+
+            $validRouterIfaceValues = array_column($routerIfaceOptions, 'value');
+            $defaultRouterIface = count($wanInterfaces) > 1
+                ? self::ALL_WAN_INTERFACE
+                : $router->primaryWanInterface();
+            $requestedForRouter = $routerInterfaces[$router->id] ?? null;
+            $activeRouterIface = ($requestedForRouter && in_array($requestedForRouter, $validRouterIfaceValues, true))
+                ? $requestedForRouter
+                : $defaultRouterIface;
 
             $rWanRx = 0;
             $rWanTx = 0;
@@ -187,6 +223,9 @@ class DashboardController extends Controller
                 'devices_blocked' => (int) ($counts->blocked ?? 0),
                 'last_polled_at' => $router->last_polled_at?->timezone($tz)->format('H:i:s, d M Y'),
                 'last_error' => $router->last_error,
+                'interfaces' => $routerIfaceOptions,
+                'active_interface' => $activeRouterIface,
+                'chart' => $this->buildTrafficSeries($router, $activeRouterIface, $range),
             ];
         }
 
@@ -355,6 +394,10 @@ class DashboardController extends Controller
     private function buildTrafficSeries(Router $router, string $interface, string $range): array
     {
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $targetInterfaces = $interface === self::ALL_WAN_INTERFACE
+            ? $router->wanInterfaces()
+            : [$interface];
+
         $labels = [];
         $rx = [];
         $tx = [];
@@ -363,15 +406,36 @@ class DashboardController extends Controller
             $since = $range === 'live' ? now()->subMinutes(30) : now()->subHour();
             $rows = TrafficMetric::query()
                 ->where('router_id', $router->id)
-                ->where('interface_name', $interface)
+                ->whereIn('interface_name', $targetInterfaces)
                 ->where('recorded_at', '>=', $since)
                 ->orderBy('recorded_at')
+                ->orderBy('id')
                 ->get();
 
-            foreach ($rows as $row) {
-                $labels[] = $row->recorded_at->timezone($tz)->format('H:i');
-                $rx[] = $row->rx_bps;
-                $tx[] = $row->tx_bps;
+            if (count($targetInterfaces) === 1) {
+                foreach ($rows as $row) {
+                    $labels[] = $row->recorded_at->timezone($tz)->format('H:i');
+                    $rx[] = $row->rx_bps;
+                    $tx[] = $row->tx_bps;
+                }
+            } else {
+                // Aggregate multiple WAN ports per minute without double-counting duplicate samples in the same minute.
+                $buckets = [];
+                foreach ($rows as $row) {
+                    $localTime = $row->recorded_at->timezone($tz);
+                    $key = $localTime->format('Y-m-d H:i');
+                    $buckets[$key]['label'] = $localTime->format('H:i');
+                    $buckets[$key]['ifaces'][$row->interface_name] = [
+                        'rx' => $row->rx_bps,
+                        'tx' => $row->tx_bps,
+                    ];
+                }
+
+                foreach ($buckets as $bucket) {
+                    $labels[] = $bucket['label'];
+                    $rx[] = array_sum(array_column($bucket['ifaces'], 'rx'));
+                    $tx[] = array_sum(array_column($bucket['ifaces'], 'tx'));
+                }
             }
         } else {
             $days = match ($range) {
@@ -384,7 +448,7 @@ class DashboardController extends Controller
 
             $rows = TrafficAggregate::query()
                 ->where('router_id', $router->id)
-                ->where('interface_name', $interface)
+                ->whereIn('interface_name', $targetInterfaces)
                 ->where('granularity', $granularity)
                 ->where('bucket_start', '>=', now()->subDays($days))
                 ->orderBy('bucket_start')
@@ -393,7 +457,7 @@ class DashboardController extends Controller
             if ($rows->isEmpty() && $granularity === 'daily') {
                 $rows = TrafficAggregate::query()
                     ->where('router_id', $router->id)
-                    ->where('interface_name', $interface)
+                    ->whereIn('interface_name', $targetInterfaces)
                     ->where('granularity', 'hourly')
                     ->where('bucket_start', '>=', now()->subDays($days))
                     ->orderBy('bucket_start')
@@ -401,10 +465,29 @@ class DashboardController extends Controller
                 $format = 'd M H:i';
             }
 
-            foreach ($rows as $row) {
-                $labels[] = $row->bucket_start->timezone($tz)->format($format);
-                $rx[] = $row->avg_rx_bps;
-                $tx[] = $row->avg_tx_bps;
+            if (count($targetInterfaces) === 1) {
+                foreach ($rows as $row) {
+                    $labels[] = $row->bucket_start->timezone($tz)->format($format);
+                    $rx[] = $row->avg_rx_bps;
+                    $tx[] = $row->avg_tx_bps;
+                }
+            } else {
+                $buckets = [];
+                foreach ($rows as $row) {
+                    $localTime = $row->bucket_start->timezone($tz);
+                    $key = $localTime->format('Y-m-d H:i');
+                    $buckets[$key]['label'] = $localTime->format($format);
+                    $buckets[$key]['ifaces'][$row->interface_name] = [
+                        'rx' => $row->avg_rx_bps,
+                        'tx' => $row->avg_tx_bps,
+                    ];
+                }
+
+                foreach ($buckets as $bucket) {
+                    $labels[] = $bucket['label'];
+                    $rx[] = array_sum(array_column($bucket['ifaces'], 'rx'));
+                    $tx[] = array_sum(array_column($bucket['ifaces'], 'tx'));
+                }
             }
         }
 
@@ -418,6 +501,26 @@ class DashboardController extends Controller
             'unit' => $useMbps ? 'Mbps' : 'Kbps',
             'divisor' => $useMbps ? 1_000_000 : 1_000,
         ];
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function extractRouterInterfaces(Request $request): array
+    {
+        $raw = $request->query('router_interfaces');
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $result = [];
+        foreach ($raw as $routerId => $iface) {
+            if (is_numeric($routerId) && is_string($iface) && trim($iface) !== '') {
+                $result[(int) $routerId] = trim($iface);
+            }
+        }
+
+        return $result;
     }
 
     private function sanitizeRange(string $range): string

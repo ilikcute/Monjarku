@@ -21,6 +21,8 @@ const props = defineProps({
     txBps: { type: Array, default: () => [] },
     unit: { type: String, default: 'Mbps' },
     divisor: { type: Number, default: 1000000 },
+    heightClass: { type: String, default: 'h-72' },
+    compact: { type: Boolean, default: false },
 });
 
 const canvasRef = ref(null);
@@ -29,6 +31,8 @@ let chartInstance = null;
 
 function buildDataset() {
     const div = props.divisor || 1000000;
+    const hidePoints = props.compact ? props.labels.length > 20 : props.labels.length > 40;
+
     return {
         labels: props.labels,
         datasets: [
@@ -40,7 +44,7 @@ function buildDataset() {
                 borderWidth: 2,
                 fill: true,
                 tension: 0.3,
-                pointRadius: props.labels.length > 40 ? 0 : 2,
+                pointRadius: hidePoints ? 0 : 2,
             },
             {
                 label: `Upload (${props.unit})`,
@@ -50,7 +54,7 @@ function buildDataset() {
                 borderWidth: 2,
                 fill: true,
                 tension: 0.3,
-                pointRadius: props.labels.length > 40 ? 0 : 2,
+                pointRadius: hidePoints ? 0 : 2,
             },
         ],
     };
@@ -76,7 +80,12 @@ function renderChart() {
             plugins: {
                 legend: {
                     position: 'top',
-                    labels: { color: textColor, boxWidth: 12, usePointStyle: true },
+                    labels: {
+                        color: textColor,
+                        boxWidth: props.compact ? 10 : 12,
+                        font: { size: props.compact ? 11 : 12 },
+                        usePointStyle: true,
+                    },
                 },
                 tooltip: {
                     callbacks: {
@@ -87,13 +96,19 @@ function renderChart() {
             scales: {
                 x: {
                     grid: { display: false },
-                    ticks: { color: textColor, maxTicksLimit: 10 },
+                    ticks: {
+                        color: textColor,
+                        maxTicksLimit: props.compact ? 6 : 10,
+                        font: { size: props.compact ? 10 : 11 },
+                    },
                 },
                 y: {
                     beginAtZero: true,
                     grid: { color: gridColor },
                     ticks: {
                         color: textColor,
+                        maxTicksLimit: props.compact ? 5 : 8,
+                        font: { size: props.compact ? 10 : 11 },
                         callback: (val) => `${val} ${props.unit}`,
                     },
                 },
@@ -102,13 +117,26 @@ function renderChart() {
     });
 }
 
+function syncChartData() {
+    if (!chartInstance) {
+        renderChart();
+        return;
+    }
+
+    chartInstance.data = buildDataset();
+    chartInstance.options.plugins.tooltip.callbacks.label = (ctx) => `${ctx.dataset.label}: ${ctx.parsed.y} ${props.unit}`;
+    chartInstance.options.scales.y.ticks.callback = (val) => `${val} ${props.unit}`;
+    chartInstance.update('none');
+}
+
 onMounted(renderChart);
-watch(() => [props.labels, props.rxBps, props.txBps, props.unit, ui.darkMode], renderChart, { deep: true });
+watch(() => [props.labels, props.rxBps, props.txBps, props.unit, props.divisor], syncChartData, { deep: true });
+watch(() => [ui.darkMode, props.compact], renderChart);
 onBeforeUnmount(() => chartInstance?.destroy());
 </script>
 
 <template>
-    <div class="relative h-72 w-full">
+    <div :class="['relative w-full', heightClass]">
         <canvas ref="canvasRef" />
     </div>
 </template>
