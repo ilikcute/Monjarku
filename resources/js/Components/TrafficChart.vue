@@ -19,11 +19,15 @@ const props = defineProps({
     labels: { type: Array, default: () => [] },
     rxBps: { type: Array, default: () => [] },
     txBps: { type: Array, default: () => [] },
+    buckets: { type: Array, default: () => [] },
     unit: { type: String, default: 'Mbps' },
     divisor: { type: Number, default: 1000000 },
     heightClass: { type: String, default: 'h-72' },
     compact: { type: Boolean, default: false },
+    clickable: { type: Boolean, default: true },
 });
+
+const emit = defineEmits(['select-point']);
 
 const canvasRef = ref(null);
 const ui = useUiStore();
@@ -77,6 +81,26 @@ function renderChart() {
             responsive: true,
             maintainAspectRatio: false,
             interaction: { mode: 'index', intersect: false },
+            onHover: (event, elements) => {
+                const target = event?.native?.target;
+                if (!target) return;
+                target.style.cursor = props.clickable && props.buckets.length > 0 && elements.length > 0 ? 'pointer' : 'default';
+            },
+            onClick: (event) => {
+                if (!props.clickable || !chartInstance || props.buckets.length === 0) return;
+                const elements = chartInstance.getElementsAtEventForMode(event, 'index', { intersect: false }, true);
+                if (!elements.length) return;
+                const index = elements[0].index;
+                const bucket = props.buckets[index];
+                if (!bucket) return;
+                emit('select-point', {
+                    index,
+                    label: props.labels[index],
+                    bucket,
+                    rxBps: props.rxBps[index] ?? 0,
+                    txBps: props.txBps[index] ?? 0,
+                });
+            },
             plugins: {
                 legend: {
                     position: 'top',
@@ -89,7 +113,13 @@ function renderChart() {
                 },
                 tooltip: {
                     callbacks: {
+                        title: (items) => {
+                            const idx = items?.[0]?.dataIndex;
+                            const bucket = idx !== undefined ? props.buckets[idx] : null;
+                            return bucket?.range_label || items?.[0]?.label || '';
+                        },
                         label: (ctx) => `${ctx.dataset.label}: ${ctx.parsed.y} ${props.unit}`,
+                        footer: () => (props.clickable && props.buckets.length > 0 ? 'Klik titik untuk lihat penyebab & detail pemakaian' : ''),
                     },
                 },
             },
@@ -124,13 +154,20 @@ function syncChartData() {
     }
 
     chartInstance.data = buildDataset();
+    chartInstance.options.plugins.tooltip.callbacks.title = (items) => {
+        const idx = items?.[0]?.dataIndex;
+        const bucket = idx !== undefined ? props.buckets[idx] : null;
+        return bucket?.range_label || items?.[0]?.label || '';
+    };
     chartInstance.options.plugins.tooltip.callbacks.label = (ctx) => `${ctx.dataset.label}: ${ctx.parsed.y} ${props.unit}`;
+    chartInstance.options.plugins.tooltip.callbacks.footer = () =>
+        props.clickable && props.buckets.length > 0 ? 'Klik titik untuk lihat penyebab & detail pemakaian' : '';
     chartInstance.options.scales.y.ticks.callback = (val) => `${val} ${props.unit}`;
     chartInstance.update('none');
 }
 
 onMounted(renderChart);
-watch(() => [props.labels, props.rxBps, props.txBps, props.unit, props.divisor], syncChartData, { deep: true });
+watch(() => [props.labels, props.rxBps, props.txBps, props.buckets, props.unit, props.divisor], syncChartData, { deep: true });
 watch(() => [ui.darkMode, props.compact], renderChart);
 onBeforeUnmount(() => chartInstance?.destroy());
 </script>

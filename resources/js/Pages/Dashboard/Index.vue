@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Head, Link, router as inertiaRouter, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import TrafficChart from '@/Components/TrafficChart.vue';
+import TrafficSpikeModal from '@/Components/TrafficSpikeModal.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import InfoTooltip from '@/Components/InfoTooltip.vue';
 import SortableTh from '@/Components/SortableTh.vue';
@@ -47,6 +48,13 @@ const multiChartLayout = ref('grid');
 const refreshing = ref(false);
 const modalMode = ref(null);
 const modalDevice = ref(null);
+const spikeModalOpen = ref(false);
+const spikeModalLoading = ref(false);
+const spikeModalError = ref(null);
+const spikeRouterId = ref(null);
+const spikeRouterName = ref('');
+const spikePointInfo = ref(null);
+const spikePayload = ref(null);
 let timerId = null;
 
 function syncRouterInterfaces(payload) {
@@ -140,6 +148,47 @@ function changeRouterInterface(routerId, iface) {
 function openControl(mode, userRow) {
     modalMode.value = mode;
     modalDevice.value = userRow;
+}
+
+async function openTrafficSpike(routerId, routerName, point) {
+    if (!point?.bucket?.start || !point?.bucket?.end) return;
+
+    spikeModalOpen.value = true;
+    spikeModalLoading.value = true;
+    spikeModalError.value = null;
+    spikeRouterId.value = routerId || null;
+    spikeRouterName.value = routerName || '';
+    spikePointInfo.value = point;
+    spikePayload.value = null;
+
+    try {
+        const params = new URLSearchParams({
+            start: point.bucket.start,
+            end: point.bucket.end,
+        });
+        if (routerId) {
+            params.set('router_id', String(routerId));
+        }
+
+        const res = await fetch(`/api/dashboard/traffic-window?${params.toString()}`, {
+            headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) {
+            throw new Error('Gagal memuat detail pemakaian trafik.');
+        }
+
+        const json = await res.json();
+        spikePayload.value = json.data;
+    } catch (err) {
+        spikeModalError.value = err?.message || 'Gagal memuat detail pemakaian trafik.';
+    } finally {
+        spikeModalLoading.value = false;
+    }
+}
+
+function handleSpikeControl(mode, deviceRow) {
+    spikeModalOpen.value = false;
+    openControl(mode, deviceRow);
 }
 
 onMounted(restartTimer);
@@ -403,10 +452,12 @@ const statusClasses = computed(() => {
                                     :labels="r.chart.labels"
                                     :rx-bps="r.chart.rx_bps"
                                     :tx-bps="r.chart.tx_bps"
+                                    :buckets="r.chart.buckets || []"
                                     :unit="r.chart.unit"
                                     :divisor="r.chart.divisor"
                                     :height-class="multiChartLayout === 'wide' ? 'h-64' : 'h-52'"
                                     :compact="multiChartLayout === 'grid'"
+                                    @select-point="(point) => openTrafficSpike(r.id, r.name, point)"
                                 />
                                 <div
                                     v-else
@@ -566,7 +617,7 @@ const statusClasses = computed(() => {
                     <div>
                         <h2 class="text-base font-semibold">Grafik Traffic Interface</h2>
                         <p class="text-xs text-slate-500 dark:text-slate-400">
-                            Satuan otomatis ({{ data.chart.unit }}). Pilih interface dan rentang waktu untuk melihat kejenuhan bandwidth.
+                            Satuan otomatis ({{ data.chart.unit }}). Klik titik grafik untuk lihat penyebab lonjakan atau filter ke <code class="text-[11px]">/bandwidth</code>.
                         </p>
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
@@ -601,8 +652,10 @@ const statusClasses = computed(() => {
                     :labels="data.chart.labels"
                     :rx-bps="data.chart.rx_bps"
                     :tx-bps="data.chart.tx_bps"
+                    :buckets="data.chart.buckets || []"
                     :unit="data.chart.unit"
                     :divisor="data.chart.divisor"
+                    @select-point="(point) => openTrafficSpike(data.router?.id, data.router?.name, point)"
                 />
             </div>
 
@@ -750,6 +803,19 @@ const statusClasses = computed(() => {
                 </div>
             </div>
         </div>
+
+        <TrafficSpikeModal
+            :open="spikeModalOpen"
+            :loading="spikeModalLoading"
+            :error="spikeModalError"
+            :router-id="spikeRouterId"
+            :router-name="spikeRouterName"
+            :point-info="spikePointInfo"
+            :payload="spikePayload"
+            :is-admin="isAdmin"
+            @close="spikeModalOpen = false"
+            @control="handleSpikeControl"
+        />
 
         <DeviceControlModals
             :mode="modalMode"

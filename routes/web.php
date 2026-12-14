@@ -25,6 +25,7 @@ Route::middleware('auth')->group(function () {
     // Dashboard & live metrics API (FR-04, FR-05)
     Route::get('/', [DashboardController::class, 'index'])->name('dashboard');
     Route::get('/api/dashboard/metrics', [DashboardController::class, 'metrics'])->name('dashboard.metrics');
+    Route::get('/api/dashboard/traffic-window', [DashboardController::class, 'trafficWindow'])->name('dashboard.traffic-window');
 
     // Connected devices & MikroTik controls (FR-06, FR-12, FR-13)
     Route::get('/devices', [DeviceController::class, 'index'])->name('devices.index');

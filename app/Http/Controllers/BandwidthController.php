@@ -2,16 +2,14 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\CategoryTrafficSample;
 use App\Models\Device;
-use App\Models\DeviceTrafficSample;
 use App\Models\DnsBypassEvent;
-use App\Models\DomainActivity;
 use App\Models\Router;
 use App\Models\ServiceCategory;
 use App\Services\ActiveRouterResolver;
 use App\Services\AuditLogger;
 use App\Services\BandwidthCalculator;
+use App\Services\TrafficWindowService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -27,6 +25,7 @@ class BandwidthController extends Controller
         private readonly BandwidthCalculator $calculator,
         private readonly AuditLogger $audit,
         private readonly ActiveRouterResolver $routerResolver,
+        private readonly TrafficWindowService $windowService,
     ) {}
 
     public function index(Request $request): Response
@@ -39,9 +38,28 @@ class BandwidthController extends Controller
             ? (int) $request->query('limit', 10)
             : 10;
 
-        $topUsers = $routers->isNotEmpty() ? $this->buildTopUsers($routers, $range, $limit) : [];
-        $categoryUsage = $routers->isNotEmpty() ? $this->buildCategoryUsage($routers, $range) : [];
+        $customWindow = $this->resolveCustomWindow($request);
+        $startAt = $customWindow ? $customWindow['start_utc'] : null;
+        $endAt = $customWindow ? $customWindow['end_utc'] : null;
+
+        $topUsers = $routers->isNotEmpty()
+            ? ($customWindow
+                ? $this->windowService->topUsers($routers, $startAt, $endAt, $limit)
+                : $this->buildTopUsers($routers, $range, $limit))
+            : [];
+
+        $categoryUsage = $routers->isNotEmpty()
+            ? $this->windowService->categories(
+                $routers,
+                $startAt ?? ($range === 'live' ? now()->subHour() : $this->rangeStart($range)),
+                $endAt
+            )
+            : [];
+
         $bypassEvents = $routers->isNotEmpty() ? $this->buildDnsBypass($routers) : [];
+        $topDomains = ($routers->isNotEmpty() && $customWindow)
+            ? $this->windowService->topDomains($routers, $startAt, $endAt, $limit)
+            : [];
 
         $categories = ServiceCategory::query()
             ->orderByDesc('is_system')
@@ -58,10 +76,22 @@ class BandwidthController extends Controller
                 'is_active' => $c->is_active,
             ]);
 
+        $singleRouter = $routers->count() === 1 ? $routers->first() : null;
+
         return Inertia::render('Bandwidth/Index', [
-            'range' => $range,
+            'range' => $customWindow ? 'custom' : $range,
             'limit' => $limit,
+            'activeRouterId' => is_numeric($request->query('router_id')) ? $singleRouter?->id : null,
+            'activeRouterName' => $singleRouter ? $singleRouter->name : ($routers->isNotEmpty() ? "Semua MikroTik ({$routers->count()} Router)" : null),
+            'customWindow' => $customWindow ? [
+                'start' => $customWindow['start_iso'],
+                'end' => $customWindow['end_iso'],
+                'start_input' => $customWindow['start_input'],
+                'end_input' => $customWindow['end_input'],
+                'label' => $customWindow['label'],
+            ] : null,
             'topUsers' => $topUsers,
+            'topDomains' => $topDomains,
             'categoryUsage' => $categoryUsage,
             'categories' => $categories,
             'dnsBypassEvents' => $bypassEvents,
@@ -205,221 +235,47 @@ class BandwidthController extends Controller
             })->all();
         }
 
-        $since = $this->rangeStart($range);
-        $rows = DeviceTrafficSample::query()
-            ->selectRaw('device_id, SUM(rx_bytes_delta) as rx_bytes, SUM(tx_bytes_delta) as tx_bytes')
-            ->whereIn('router_id', $routerIds)
-            ->where('recorded_at', '>=', $since)
-            ->groupBy('device_id')
-            ->orderByRaw('(SUM(rx_bytes_delta) + SUM(tx_bytes_delta)) DESC')
-            ->limit($limit)
-            ->get();
-
-        $devicesMap = Device::with('router:id,name')->whereIn('id', $rows->pluck('device_id'))->get()->keyBy('id');
-        $grand = max(1, (int) $rows->sum(fn ($r) => (int) $r->rx_bytes + (int) $r->tx_bytes));
-
-        return $rows->map(function ($row) use ($devicesMap, $grand): array {
-            /** @var Device|null $d */
-            $d = $devicesMap->get($row->device_id);
-            $rx = (int) $row->rx_bytes;
-            $tx = (int) $row->tx_bytes;
-            $total = $rx + $tx;
-
-            return [
-                'device_id' => $row->device_id,
-                'router_name' => $d?->router?->name ?? '-',
-                'name' => $d ? $d->displayName() : "Device #{$row->device_id}",
-                'ip_address' => $d?->ip_address ?? '-',
-                'is_protected' => $d?->is_protected ?? false,
-                'is_blocked' => $d?->is_blocked ?? false,
-                'bandwidth_limit_up' => $d?->bandwidth_limit_up,
-                'bandwidth_limit_down' => $d?->bandwidth_limit_down,
-                'download_value' => $rx,
-                'upload_value' => $tx,
-                'total_value' => $total,
-                'download_formatted' => $this->calculator->formatBytes($rx),
-                'upload_formatted' => $this->calculator->formatBytes($tx),
-                'total_formatted' => $this->calculator->formatBytes($total),
-                'percent' => round(($total / $grand) * 100, 1),
-            ];
-        })->all();
+        return $this->windowService->topUsers($routers, $this->rangeStart($range), null, $limit);
     }
 
     /**
-     * Build category usage summary including per-category IP/device drill-down (FR-08).
-     *
-     * @param  Collection<int, Router>  $routers
-     * @return array<int, array<string, mixed>>
+     * @return array{start_utc: Carbon, end_utc: Carbon, start_iso: string, end_iso: string, start_input: string, end_input: string, label: string}|null
      */
-    private function buildCategoryUsage(Collection $routers, string $range): array
+    private function resolveCustomWindow(Request $request): ?array
     {
-        $routerIds = $routers->pluck('id')->all();
-        $since = $range === 'live' ? now()->subHour() : $this->rangeStart($range);
-        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $rawStart = $request->query('start');
+        $rawEnd = $request->query('end');
 
-        $rows = CategoryTrafficSample::query()
-            ->selectRaw('service_category_id, SUM(rx_bytes_delta) as rx_bytes, SUM(tx_bytes_delta) as tx_bytes')
-            ->whereIn('router_id', $routerIds)
-            ->where('recorded_at', '>=', $since)
-            ->groupBy('service_category_id')
-            ->orderByRaw('(SUM(rx_bytes_delta) + SUM(tx_bytes_delta)) DESC')
-            ->get();
-
-        // Batch per-device totals per category (no N+1 queries).
-        $deviceSampleRows = CategoryTrafficSample::query()
-            ->selectRaw('service_category_id, device_id, SUM(rx_bytes_delta) as rx_bytes, SUM(tx_bytes_delta) as tx_bytes, MAX(recorded_at) as last_seen_at')
-            ->whereIn('router_id', $routerIds)
-            ->whereNotNull('device_id')
-            ->where('recorded_at', '>=', $since)
-            ->groupBy('service_category_id', 'device_id')
-            ->orderByRaw('(SUM(rx_bytes_delta) + SUM(tx_bytes_delta)) DESC')
-            ->get();
-
-        // Batch domain activities per category + device so admin sees which domains each IP accessed.
-        $domainRows = DomainActivity::query()
-            ->select(['service_category_id', 'device_id', 'domain', 'rx_bytes', 'tx_bytes', 'last_seen_at'])
-            ->whereIn('router_id', $routerIds)
-            ->whereNotNull('service_category_id')
-            ->where('last_seen_at', '>=', $since)
-            ->orderByDesc('last_seen_at')
-            ->get();
-
-        $domainsByCatDev = [];
-        $activityTotalsByCatDev = [];
-        foreach ($domainRows as $act) {
-            $key = "{$act->service_category_id}|{$act->device_id}";
-            if (! isset($domainsByCatDev[$key])) {
-                $domainsByCatDev[$key] = [];
-            }
-            if (! in_array($act->domain, $domainsByCatDev[$key], true)) {
-                $domainsByCatDev[$key][] = $act->domain;
-            }
-            if (! isset($activityTotalsByCatDev[$key])) {
-                $activityTotalsByCatDev[$key] = [
-                    'service_category_id' => $act->service_category_id,
-                    'device_id' => $act->device_id,
-                    'rx_bytes' => 0,
-                    'tx_bytes' => 0,
-                    'last_seen_at' => $act->last_seen_at,
-                ];
-            }
-            $activityTotalsByCatDev[$key]['rx_bytes'] += $act->rx_bytes;
-            $activityTotalsByCatDev[$key]['tx_bytes'] += $act->tx_bytes;
+        if (! is_string($rawStart) || trim($rawStart) === '') {
+            return null;
         }
 
-        // Merge device entries from CategoryTrafficSample and DomainActivity.
-        $mergedPerCat = [];
-        $allDeviceIds = [];
+        try {
+            $startUtc = $this->windowService->parseDateTime($rawStart);
+            $endUtc = (is_string($rawEnd) && trim($rawEnd) !== '')
+                ? $this->windowService->parseDateTime($rawEnd)
+                : $startUtc->copy()->addHour()->subSecond();
 
-        foreach ($deviceSampleRows as $row) {
-            $catId = (int) $row->service_category_id;
-            $devId = (int) $row->device_id;
-            $allDeviceIds[$devId] = true;
-            $mergedPerCat[$catId][$devId] = [
-                'rx_bytes' => (int) $row->rx_bytes,
-                'tx_bytes' => (int) $row->tx_bytes,
-                'last_seen_at' => $row->last_seen_at ? Carbon::parse($row->last_seen_at) : null,
+            if ($endUtc->lt($startUtc)) {
+                $endUtc = $startUtc->copy()->endOfMinute();
+            }
+
+            $tz = config('netwatch.timezone', 'Asia/Jakarta');
+            $startLocal = $startUtc->copy()->timezone($tz);
+            $endLocal = $endUtc->copy()->timezone($tz);
+
+            return [
+                'start_utc' => $startUtc,
+                'end_utc' => $endUtc,
+                'start_iso' => $startLocal->toIso8601String(),
+                'end_iso' => $endLocal->toIso8601String(),
+                'start_input' => $startLocal->format('Y-m-d\TH:i'),
+                'end_input' => $endLocal->format('Y-m-d\TH:i'),
+                'label' => $this->windowService->formatWindowLabel($startUtc, $endUtc),
             ];
+        } catch (\Throwable) {
+            return null;
         }
-
-        foreach ($activityTotalsByCatDev as $item) {
-            $catId = (int) $item['service_category_id'];
-            $devId = (int) $item['device_id'];
-            $allDeviceIds[$devId] = true;
-            if (! isset($mergedPerCat[$catId][$devId])) {
-                $mergedPerCat[$catId][$devId] = [
-                    'rx_bytes' => (int) $item['rx_bytes'],
-                    'tx_bytes' => (int) $item['tx_bytes'],
-                    'last_seen_at' => $item['last_seen_at'],
-                ];
-            }
-        }
-
-        $devicesMap = $allDeviceIds !== []
-            ? Device::with('router:id,name')->whereIn('id', array_keys($allDeviceIds))->get()->keyBy('id')
-            : collect();
-
-        $catIds = array_values(array_unique(array_merge(
-            $rows->pluck('service_category_id')->map(fn ($id) => (int) $id)->all(),
-            array_keys($mergedPerCat)
-        )));
-        $catMap = ServiceCategory::whereIn('id', $catIds)->get()->keyBy('id');
-
-        $totalsByCat = [];
-        foreach ($rows as $row) {
-            $totalsByCat[(int) $row->service_category_id] = [
-                'rx_bytes' => (int) $row->rx_bytes,
-                'tx_bytes' => (int) $row->tx_bytes,
-            ];
-        }
-        foreach ($mergedPerCat as $catId => $devList) {
-            if (! isset($totalsByCat[$catId])) {
-                $totalsByCat[$catId] = [
-                    'rx_bytes' => array_sum(array_column($devList, 'rx_bytes')),
-                    'tx_bytes' => array_sum(array_column($devList, 'tx_bytes')),
-                ];
-            }
-        }
-
-        uasort($totalsByCat, fn ($a, $b) => ($b['rx_bytes'] + $b['tx_bytes']) <=> ($a['rx_bytes'] + $a['tx_bytes']));
-        $grand = max(1, array_sum(array_map(fn ($t) => $t['rx_bytes'] + $t['tx_bytes'], $totalsByCat)));
-
-        $result = [];
-        foreach ($totalsByCat as $catId => $totals) {
-            $cat = $catMap->get($catId);
-            $rx = $totals['rx_bytes'];
-            $tx = $totals['tx_bytes'];
-            $total = $rx + $tx;
-
-            $catDevicesRaw = $mergedPerCat[$catId] ?? [];
-            uasort($catDevicesRaw, fn ($a, $b) => ($b['rx_bytes'] + $b['tx_bytes']) <=> ($a['rx_bytes'] + $a['tx_bytes']));
-            $catGrand = max(1, array_sum(array_map(fn ($d) => $d['rx_bytes'] + $d['tx_bytes'], $catDevicesRaw)));
-
-            $devicesList = [];
-            foreach ($catDevicesRaw as $devId => $stats) {
-                /** @var Device|null $device */
-                $device = $devicesMap->get($devId);
-                $devTotal = $stats['rx_bytes'] + $stats['tx_bytes'];
-                $domains = $domainsByCatDev["{$catId}|{$devId}"] ?? [];
-
-                $devicesList[] = [
-                    'device_id' => $devId,
-                    'router_name' => $device?->router?->name ?? '-',
-                    'name' => $device ? $device->displayName() : "Device #{$devId}",
-                    'ip_address' => $device?->ip_address ?? '-',
-                    'is_online' => $device?->is_online ?? false,
-                    'is_protected' => $device?->is_protected ?? false,
-                    'is_blocked' => $device?->is_blocked ?? false,
-                    'bandwidth_limit_up' => $device?->bandwidth_limit_up,
-                    'bandwidth_limit_down' => $device?->bandwidth_limit_down,
-                    'download_bytes' => $stats['rx_bytes'],
-                    'upload_bytes' => $stats['tx_bytes'],
-                    'total_bytes' => $devTotal,
-                    'download_formatted' => $this->calculator->formatBytes($stats['rx_bytes']),
-                    'upload_formatted' => $this->calculator->formatBytes($stats['tx_bytes']),
-                    'total_formatted' => $this->calculator->formatBytes($devTotal),
-                    'percent' => round(($devTotal / $catGrand) * 100, 1),
-                    'domains' => array_slice($domains, 0, 5),
-                    'more_domains_count' => max(0, count($domains) - 5),
-                    'last_seen_at' => $stats['last_seen_at']?->timezone($tz)->format('H:i, d M Y') ?? '-',
-                ];
-            }
-
-            $result[] = [
-                'id' => $catId,
-                'name' => $cat?->name ?? 'Lainnya',
-                'color' => $cat?->color ?? '#64748b',
-                'total_bytes' => $total,
-                'download_formatted' => $this->calculator->formatBytes($rx),
-                'upload_formatted' => $this->calculator->formatBytes($tx),
-                'total_formatted' => $this->calculator->formatBytes($total),
-                'percent' => round(($total / $grand) * 100, 1),
-                'device_count' => count($devicesList),
-                'devices' => $devicesList,
-            ];
-        }
-
-        return $result;
     }
 
     /**

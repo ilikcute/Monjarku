@@ -11,6 +11,7 @@ use App\Models\TrafficAggregate;
 use App\Models\TrafficMetric;
 use App\Services\ActiveRouterResolver;
 use App\Services\BandwidthCalculator;
+use App\Services\TrafficWindowService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -24,6 +25,7 @@ class DashboardController extends Controller
     public function __construct(
         private readonly BandwidthCalculator $calculator,
         private readonly ActiveRouterResolver $routerResolver,
+        private readonly TrafficWindowService $windowService,
     ) {}
 
     public function index(Request $request): Response
@@ -53,6 +55,51 @@ class DashboardController extends Controller
 
         return response()->json([
             'data' => $this->buildPayload($routers, $interface, $range, $routerInterfaces),
+        ]);
+    }
+
+    /**
+     * Return per-device, domain, and category breakdown for a clicked chart bucket window.
+     */
+    public function trafficWindow(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'start' => ['required', 'date'],
+            'end' => ['required', 'date'],
+            'router_id' => ['nullable', 'integer'],
+            'limit' => ['nullable', 'integer', 'min:1', 'max:50'],
+        ]);
+
+        $start = $this->windowService->parseDateTime((string) $validated['start']);
+        $end = $this->windowService->parseDateTime((string) $validated['end']);
+        if ($end->lt($start)) {
+            $end = $start->copy()->endOfMinute();
+        }
+
+        $routers = $this->routerResolver->resolveRouters($request);
+        if ($routers->isEmpty()) {
+            return response()->json(['data' => null], 404);
+        }
+
+        $limit = (int) ($validated['limit'] ?? 8);
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $singleRouter = $routers->count() === 1 ? $routers->first() : null;
+
+        return response()->json([
+            'data' => [
+                'router' => [
+                    'id' => $singleRouter?->id,
+                    'name' => $singleRouter ? $singleRouter->name : "Semua MikroTik ({$routers->count()} Router)",
+                ],
+                'window' => [
+                    'start' => $start->copy()->timezone($tz)->toIso8601String(),
+                    'end' => $end->copy()->timezone($tz)->toIso8601String(),
+                    'label' => $this->windowService->formatWindowLabel($start, $end),
+                ],
+                'top_users' => $this->windowService->topUsers($routers, $start, $end, $limit),
+                'top_domains' => $this->windowService->topDomains($routers, $start, $end, $limit),
+                'categories' => $this->windowService->categories($routers, $start, $end),
+            ],
         ]);
     }
 
@@ -389,7 +436,7 @@ class DashboardController extends Controller
     }
 
     /**
-     * @return array{labels: array<int, string>, rx_bps: array<int, int>, tx_bps: array<int, int>, unit: string, divisor: int}
+     * @return array{labels: array<int, string>, rx_bps: array<int, int>, tx_bps: array<int, int>, buckets: array<int, array{start: string, end: string, label: string, range_label: string}>, unit: string, divisor: int}
      */
     private function buildTrafficSeries(Router $router, string $interface, string $range): array
     {
@@ -401,6 +448,7 @@ class DashboardController extends Controller
         $labels = [];
         $rx = [];
         $tx = [];
+        $bucketsMeta = [];
 
         if (in_array($range, ['live', '1h'], true)) {
             $since = $range === 'live' ? now()->subMinutes(30) : now()->subHour();
@@ -414,9 +462,20 @@ class DashboardController extends Controller
 
             if (count($targetInterfaces) === 1) {
                 foreach ($rows as $row) {
-                    $labels[] = $row->recorded_at->timezone($tz)->format('H:i');
+                    $localTime = $row->recorded_at->timezone($tz);
+                    $start = $localTime->copy()->startOfMinute();
+                    $end = $localTime->copy()->endOfMinute();
+                    $label = $localTime->format('H:i');
+
+                    $labels[] = $label;
                     $rx[] = $row->rx_bps;
                     $tx[] = $row->tx_bps;
+                    $bucketsMeta[] = [
+                        'start' => $start->toIso8601String(),
+                        'end' => $end->toIso8601String(),
+                        'label' => $label,
+                        'range_label' => $localTime->format('d M Y, H:i').' WIB',
+                    ];
                 }
             } else {
                 // Aggregate multiple WAN ports per minute without double-counting duplicate samples in the same minute.
@@ -425,6 +484,7 @@ class DashboardController extends Controller
                     $localTime = $row->recorded_at->timezone($tz);
                     $key = $localTime->format('Y-m-d H:i');
                     $buckets[$key]['label'] = $localTime->format('H:i');
+                    $buckets[$key]['time'] = $localTime;
                     $buckets[$key]['ifaces'][$row->interface_name] = [
                         'rx' => $row->rx_bps,
                         'tx' => $row->tx_bps,
@@ -432,9 +492,16 @@ class DashboardController extends Controller
                 }
 
                 foreach ($buckets as $bucket) {
+                    $localTime = $bucket['time'];
                     $labels[] = $bucket['label'];
                     $rx[] = array_sum(array_column($bucket['ifaces'], 'rx'));
                     $tx[] = array_sum(array_column($bucket['ifaces'], 'tx'));
+                    $bucketsMeta[] = [
+                        'start' => $localTime->copy()->startOfMinute()->toIso8601String(),
+                        'end' => $localTime->copy()->endOfMinute()->toIso8601String(),
+                        'label' => $bucket['label'],
+                        'range_label' => $localTime->format('d M Y, H:i').' WIB',
+                    ];
                 }
             }
         } else {
@@ -462,14 +529,44 @@ class DashboardController extends Controller
                     ->where('bucket_start', '>=', now()->subDays($days))
                     ->orderBy('bucket_start')
                     ->get();
+                $granularity = 'hourly';
                 $format = 'd M H:i';
             }
 
+            $makeBucketWindow = static function ($localTime) use ($granularity): array {
+                if ($granularity === 'daily') {
+                    return [
+                        'start' => $localTime->copy()->startOfDay()->toIso8601String(),
+                        'end' => $localTime->copy()->endOfDay()->toIso8601String(),
+                        'range_label' => $localTime->format('d M Y').' (Seharian)',
+                    ];
+                }
+
+                $start = $localTime->copy();
+                $end = $localTime->copy()->addHour()->subSecond();
+
+                return [
+                    'start' => $start->toIso8601String(),
+                    'end' => $end->toIso8601String(),
+                    'range_label' => $start->format('d M Y, H:i').'–'.$end->format('H:i').' WIB',
+                ];
+            };
+
             if (count($targetInterfaces) === 1) {
                 foreach ($rows as $row) {
-                    $labels[] = $row->bucket_start->timezone($tz)->format($format);
+                    $localTime = $row->bucket_start->timezone($tz);
+                    $label = $localTime->format($format);
+                    $win = $makeBucketWindow($localTime);
+
+                    $labels[] = $label;
                     $rx[] = $row->avg_rx_bps;
                     $tx[] = $row->avg_tx_bps;
+                    $bucketsMeta[] = [
+                        'start' => $win['start'],
+                        'end' => $win['end'],
+                        'label' => $label,
+                        'range_label' => $win['range_label'],
+                    ];
                 }
             } else {
                 $buckets = [];
@@ -477,6 +574,7 @@ class DashboardController extends Controller
                     $localTime = $row->bucket_start->timezone($tz);
                     $key = $localTime->format('Y-m-d H:i');
                     $buckets[$key]['label'] = $localTime->format($format);
+                    $buckets[$key]['time'] = $localTime;
                     $buckets[$key]['ifaces'][$row->interface_name] = [
                         'rx' => $row->avg_rx_bps,
                         'tx' => $row->avg_tx_bps,
@@ -484,9 +582,16 @@ class DashboardController extends Controller
                 }
 
                 foreach ($buckets as $bucket) {
+                    $win = $makeBucketWindow($bucket['time']);
                     $labels[] = $bucket['label'];
                     $rx[] = array_sum(array_column($bucket['ifaces'], 'rx'));
                     $tx[] = array_sum(array_column($bucket['ifaces'], 'tx'));
+                    $bucketsMeta[] = [
+                        'start' => $win['start'],
+                        'end' => $win['end'],
+                        'label' => $bucket['label'],
+                        'range_label' => $win['range_label'],
+                    ];
                 }
             }
         }
@@ -498,6 +603,7 @@ class DashboardController extends Controller
             'labels' => $labels,
             'rx_bps' => $rx,
             'tx_bps' => $tx,
+            'buckets' => $bucketsMeta,
             'unit' => $useMbps ? 'Mbps' : 'Kbps',
             'divisor' => $useMbps ? 1_000_000 : 1_000,
         ];
