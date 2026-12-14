@@ -158,17 +158,35 @@ class RouterOsV6Client implements MikroTikClient
             '=.proplist=name,target,bytes,max-limit',
         ]);
 
+        return $this->parseSimpleQueueRows($rows);
+    }
+
+    /**
+     * Parse raw RouterOS /queue/simple/print rows into single-host (/32) device queue metrics.
+     *
+     * @param  array<int, array<string, string>>  $rows
+     * @return array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>
+     */
+    public function parseSimpleQueueRows(array $rows): array
+    {
         $result = [];
         foreach ($rows as $row) {
             $target = trim((string) ($row['target'] ?? ''));
-            $firstTarget = explode(',', $target)[0];
-            [$targetIp, $prefix] = array_pad(explode('/', $firstTarget), 2, '32');
+
+            // Skip empty or multi-IP group queues (comma-separated targets like PCQ VIP/Server groups)
+            // so aggregate group traffic is never falsely attributed to the first IP in the list.
+            if ($target === '' || str_contains($target, ',')) {
+                continue;
+            }
+
+            [$targetIp, $prefix] = array_pad(explode('/', $target), 2, '32');
 
             // Skip global/subnet/broadcast queues (e.g. 0.0.0.0/0, 192.168.25.0/24) so only host /32 queues map to devices.
             $lastOctet = str_contains($targetIp, '.') ? (int) substr($targetIp, strrpos($targetIp, '.') + 1) : -1;
             if (
                 ! filter_var($targetIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
                 || $targetIp === '0.0.0.0'
+                || ! ctype_digit((string) $prefix)
                 || (int) $prefix !== 32
                 || $lastOctet === 0
                 || $lastOctet === 255
@@ -509,7 +527,7 @@ class RouterOsV6Client implements MikroTikClient
      * @param  array<int, string>  $params
      * @return array<int, array<string, string>>
      */
-    private function run(Router $router, string $mode, string $command, array $params = []): array
+    protected function run(Router $router, string $mode, string $command, array $params = []): array
     {
         $socket = $this->connectAndLogin($router, $mode);
         try {
