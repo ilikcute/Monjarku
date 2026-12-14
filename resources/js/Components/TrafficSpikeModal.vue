@@ -186,7 +186,7 @@ function formatPointRate(bps) {
                                                     <Gauge class="h-3.5 w-3.5" />
                                                 </button>
                                                 <button
-                                                    v-if="!u.is_protected && !u.is_blocked"
+                                                    v-if="isAdmin && !u.is_protected && !u.is_blocked"
                                                     type="button"
                                                     class="rounded border border-rose-200 bg-rose-50 p-1 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
                                                     title="Blokir perangkat"
