@@ -158,7 +158,7 @@ it('prioritizes highest-byte WAN flows and DNS bypass probes before slicing acti
                 // Idle LAN-to-LAN flow appearing first in RouterOS output must NOT crowd out active WAN flows.
                 ['src-address' => '192.168.25.10:50000', 'dst-address' => '192.168.25.246:445', 'protocol' => 'tcp', 'orig-bytes' => '100', 'repl-bytes' => '200'],
                 ['src-address' => '192.168.25.20:51000', 'dst-address' => '142.250.1.1:443', 'protocol' => 'tcp', 'orig-bytes' => '1000', 'repl-bytes' => '5000'],
-                ['src-address' => '192.168.25.30:52000', 'dst-address' => '1.1.1.1:853', 'protocol' => 'tcp', 'orig-bytes' => '300', 'repl-bytes' => '400'],
+                ['src-address' => '192.168.25.30:52000', 'dst-address' => '1.1.1.1:853', 'reply-src-address' => '1.1.1.1:853', 'protocol' => 'tcp', 'orig-bytes' => '300', 'repl-bytes' => '400'],
                 ['src-address' => '192.168.25.40:53000', 'dst-address' => '36.66.179.217:30001', 'protocol' => 'udp', 'orig-bytes' => '500000', 'repl-bytes' => '9000000'],
             ];
         }
@@ -166,9 +166,64 @@ it('prioritizes highest-byte WAN flows and DNS bypass probes before slicing acti
 
     $conns = $client->fetchActiveConnections(new Router(['name' => 'MikroTik 238']), 3);
 
-    expect($captured['params'])->toBe(['=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes']);
+    expect($captured['params'])->toBe(['=.proplist=src-address,dst-address,reply-src-address,protocol,orig-bytes,repl-bytes']);
     expect($conns)->toHaveCount(3);
     expect($conns[0]['dst_ip'])->toBe('36.66.179.217'); // Highest-byte WAN flow first
     expect($conns[1]['dst_ip'])->toBe('142.250.1.1');   // Second WAN flow
     expect($conns[2]['dst_port'])->toBe(853);           // DNS probe retained ahead of LAN-to-LAN
+    expect($conns[2]['reply_src_ip'])->toBe('1.1.1.1');
+});
+
+it('captures ALLOWED-INTERNET comments alongside IPs and parses L2 neighbors cleanly', function () {
+    $client = new class extends RouterOsV6Client
+    {
+        protected function run(Router $router, string $mode, string $command, array $params = []): array
+        {
+            if ($command === '/ip/firewall/address-list/print') {
+                return [
+                    ['list' => 'ALLOWED-INTERNET', 'address' => '192.168.125.19', 'comment' => 'RB CEKLIST POS SATPAM', 'disabled' => 'false'],
+                    ['list' => 'ALLOWED-INTERNET', 'address' => '192.168.25.50', 'comment' => 'SERVER CABANG', 'disabled' => 'false'],
+                    ['list' => 'ALLOWED-INTERNET', 'address' => '192.168.25.99', 'comment' => 'DISABLED ENTRY', 'disabled' => 'true'],
+                ];
+            }
+
+            return [
+                [
+                    'address' => '192.168.25.250',
+                    'mac-address' => '80:30:e0:62:1d:79',
+                    'identity' => 'YOG-IDM-A01-DISTI-03',
+                    'platform' => '',
+                    'board' => '',
+                    'system-description' => 'HP J9776A 2530-24G Switch, revision YA.16.06.0006',
+                ],
+                [
+                    'address' => '192.168.25.175',
+                    'mac-address' => '6C:3B:6B:C0:A6:A9',
+                    'identity' => 'RB_IPP_YOG',
+                    'platform' => 'MikroTik',
+                    'board' => 'RB951Ui-2HnD',
+                    'system-description' => '',
+                ],
+                // Neighbor without IPv4 address should be skipped cleanly.
+                ['mac-address' => '4C:5E:0C:3E:8E:66', 'identity' => 'NoIpRouter', 'platform' => 'MikroTik'],
+            ];
+        }
+    };
+
+    $router = new Router(['name' => 'MikroTik 236']);
+    $router->id = 1;
+
+    $lists = $client->fetchAddressListIps($router, [RouterOsV6Client::ALLOWED_INTERNET_LIST_NAME]);
+    expect($lists['ALLOWED-INTERNET'])->toBe(['192.168.125.19', '192.168.25.50']);
+    expect($client->lastAllowedComments($router))->toBe([
+        '192.168.125.19' => 'RB CEKLIST POS SATPAM',
+        '192.168.25.50' => 'SERVER CABANG',
+    ]);
+
+    $neighbors = $client->fetchNeighbors($router);
+    expect($neighbors)->toHaveCount(2);
+    expect($neighbors[0]['ip'])->toBe('192.168.25.250');
+    expect($neighbors[0]['mac'])->toBe('80:30:E0:62:1D:79');
+    expect($neighbors[0]['identity'])->toBe('YOG-IDM-A01-DISTI-03');
+    expect($neighbors[1]['board'])->toBe('RB951Ui-2HnD');
 });

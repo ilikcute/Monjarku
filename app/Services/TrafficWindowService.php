@@ -337,6 +337,7 @@ class TrafficWindowService
             return [
                 'id' => $act->id,
                 'domain' => $act->domain,
+                'sample_targets' => $act->sample_targets,
                 'is_dns_unmonitored' => $act->is_dns_unmonitored,
                 'device_id' => $act->device_id,
                 'device_name' => $act->device ? $act->device->displayName() : "Device #{$act->device_id}",

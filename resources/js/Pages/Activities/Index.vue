@@ -188,6 +188,9 @@ function switchDevice(e) {
                                         <Globe class="h-3.5 w-3.5 shrink-0 text-slate-400" />
                                         <span :class="a.is_dns_unmonitored && 'text-amber-700 italic dark:text-amber-300'">{{ a.domain }}</span>
                                     </div>
+                                    <div v-if="a.sample_targets" class="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                        IP Tujuan: {{ a.sample_targets }}
+                                    </div>
                                     <div class="mt-0.5 flex flex-wrap gap-1">
                                         <span
                                             v-if="a.is_cdn_estimate"

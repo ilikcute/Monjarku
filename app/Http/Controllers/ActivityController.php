@@ -103,6 +103,7 @@ class ActivityController extends Controller
                     'device_blocked' => $a->device?->is_blocked ?? false,
                     'device_dns_bypass' => $a->device?->dns_bypass_suspected ?? false,
                     'domain' => $a->domain,
+                    'sample_targets' => $a->sample_targets,
                     'is_cdn_estimate' => $a->is_cdn_estimate,
                     'is_dns_unmonitored' => $a->is_dns_unmonitored,
                     'category_name' => $a->serviceCategory?->name ?? 'Lainnya',

@@ -160,6 +160,19 @@ class BandwidthCalculator
         '91.108.56.0/22' => 'telegram.org',
     ];
 
+    /** @var array<string, string> */
+    public const DEFAULT_FALLBACK_CIDRS = [
+        '142.250.0.0/15' => 'google-cdn.1e100.net',
+        '172.217.0.0/16' => 'google-cdn.1e100.net',
+        '173.194.0.0/16' => 'google-cdn.1e100.net',
+        '74.125.0.0/16' => 'google-cdn.1e100.net',
+        '57.144.0.0/14' => 'meta-cdn.fbcdn.net',
+        '157.240.0.0/16' => 'meta-cdn.fbcdn.net',
+        '31.13.64.0/18' => 'meta-cdn.fbcdn.net',
+        '104.16.0.0/12' => 'cloudflare.net',
+        '172.64.0.0/13' => 'cloudflare.net',
+    ];
+
     /**
      * Check whether a connection protocol + destination port belongs to known online game server port ranges.
      */
@@ -189,14 +202,34 @@ class BandwidthCalculator
      */
     public function matchKnownServiceCidr(string $ip): ?string
     {
+        $cidrs = app()->bound('config')
+            ? config('netwatch.known_service_cidrs', self::DEFAULT_SERVICE_CIDRS)
+            : self::DEFAULT_SERVICE_CIDRS;
+
+        return $this->matchCidrMap($ip, $cidrs);
+    }
+
+    /**
+     * Fallback provider CIDR lookup used only after DNS cache, TLS-SNI, and PTR return no domain.
+     */
+    public function matchProviderFallbackCidr(string $ip): ?string
+    {
+        $cidrs = app()->bound('config')
+            ? config('netwatch.known_fallback_cidrs', self::DEFAULT_FALLBACK_CIDRS)
+            : self::DEFAULT_FALLBACK_CIDRS;
+
+        return $this->matchCidrMap($ip, $cidrs);
+    }
+
+    /**
+     * @param  array<string, string>  $cidrs
+     */
+    private function matchCidrMap(string $ip, array $cidrs): ?string
+    {
         $ipLong = ip2long($ip);
         if ($ipLong === false) {
             return null;
         }
-
-        $cidrs = app()->bound('config')
-            ? config('netwatch.known_service_cidrs', self::DEFAULT_SERVICE_CIDRS)
-            : self::DEFAULT_SERVICE_CIDRS;
 
         foreach ($cidrs as $cidr => $label) {
             [$subnet, $bits] = array_pad(explode('/', (string) $cidr), 2, '32');

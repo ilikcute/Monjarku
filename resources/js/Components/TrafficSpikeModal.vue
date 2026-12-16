@@ -251,6 +251,9 @@ function formatPointRate(bps) {
                                             <Link :href="`/activities/device/${d.device_id}`" class="hover:text-blue-600 hover:underline dark:hover:text-blue-400">
                                                 {{ d.domain }}
                                             </Link>
+                                            <div v-if="d.sample_targets" class="mt-0.5 font-mono text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                                IP: {{ d.sample_targets }}
+                                            </div>
                                         </td>
                                         <td class="px-3 py-2 text-slate-600 dark:text-slate-300">
                                             {{ d.device_name }} <span class="text-slate-400">({{ d.ip_address }})</span>

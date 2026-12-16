@@ -18,6 +18,30 @@ class Device extends Model
 
     public const SCHEDULE_WORK_HOURS = 'work_hours';
 
+    public const TYPE_COMPUTER = 'computer';
+
+    public const TYPE_PHONE = 'phone';
+
+    public const TYPE_ACCESS_POINT = 'access_point';
+
+    public const TYPE_SWITCH = 'switch';
+
+    public const TYPE_ROUTER = 'router';
+
+    public const TYPE_SERVER = 'server';
+
+    public const TYPE_CCTV = 'cctv';
+
+    public const TYPE_OTHER = 'other';
+
+    public const TYPE_SOURCE_MANUAL = 'manual';
+
+    public const TYPE_SOURCE_NEIGHBOR = 'neighbor';
+
+    public const TYPE_SOURCE_COMMENT = 'mikrotik_comment';
+
+    public const TYPE_SOURCE_DOMAIN = 'domain_estimate';
+
     protected $attributes = [
         'is_online' => false,
         'is_protected' => false,
@@ -39,6 +63,9 @@ class Device extends Model
         'mac_address',
         'hostname',
         'custom_label',
+        'device_type',
+        'device_type_source',
+        'device_model',
         'is_online',
         'is_protected',
         'is_internet_allowed',
@@ -174,5 +201,56 @@ class Device extends Model
     public function hasRouterRegistration(): bool
     {
         return $this->routerRegistrationTags() !== [];
+    }
+
+    /**
+     * @return array<int, array{value: string, label: string}>
+     */
+    public static function deviceTypeOptions(): array
+    {
+        return [
+            ['value' => self::TYPE_COMPUTER, 'label' => 'Komputer / PC'],
+            ['value' => self::TYPE_PHONE, 'label' => 'Handphone'],
+            ['value' => self::TYPE_ACCESS_POINT, 'label' => 'Access Point / WiFi'],
+            ['value' => self::TYPE_SWITCH, 'label' => 'Switch'],
+            ['value' => self::TYPE_ROUTER, 'label' => 'Router'],
+            ['value' => self::TYPE_SERVER, 'label' => 'Server / VM'],
+            ['value' => self::TYPE_CCTV, 'label' => 'CCTV / DVR'],
+            ['value' => self::TYPE_OTHER, 'label' => 'Lainnya'],
+        ];
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    public static function deviceTypeValues(): array
+    {
+        return array_column(self::deviceTypeOptions(), 'value');
+    }
+
+    public function deviceTypeLabel(): ?string
+    {
+        return match ($this->device_type) {
+            self::TYPE_COMPUTER => 'Komputer / PC',
+            self::TYPE_PHONE => 'Handphone',
+            self::TYPE_ACCESS_POINT => 'Access Point / WiFi',
+            self::TYPE_SWITCH => 'Switch',
+            self::TYPE_ROUTER => 'Router',
+            self::TYPE_SERVER => 'Server / VM',
+            self::TYPE_CCTV => 'CCTV / DVR',
+            self::TYPE_OTHER => 'Lainnya',
+            default => null,
+        };
+    }
+
+    public function deviceTypeSourceLabel(): ?string
+    {
+        return match ($this->device_type_source) {
+            self::TYPE_SOURCE_MANUAL => 'Manual Admin',
+            self::TYPE_SOURCE_NEIGHBOR => 'Deteksi LLDP/MNDP',
+            self::TYPE_SOURCE_COMMENT => 'Label MikroTik',
+            self::TYPE_SOURCE_DOMAIN => 'Perkiraan Domain',
+            default => null,
+        };
     }
 }

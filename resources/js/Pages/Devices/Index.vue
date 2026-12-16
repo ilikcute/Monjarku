@@ -6,7 +6,7 @@ import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import Pagination from '@/Components/Pagination.vue';
 import SortableTh from '@/Components/SortableTh.vue';
 import { useTableSort } from '@/composables/useTableSort';
-import { Ban, CheckCircle, Eye, Gauge, Layers, Pencil, Search, Shield, ShieldAlert, SlidersHorizontal, Trash2, X } from 'lucide-vue-next';
+import { Ban, Camera, CheckCircle, Cpu, Eye, Gauge, Layers, Monitor, Network, Pencil, Router as RouterIcon, Search, Server, Shield, ShieldAlert, SlidersHorizontal, Smartphone, Trash2, Wifi, X } from 'lucide-vue-next';
 
 const props = defineProps({
     devices: { type: Object, required: true },
@@ -14,6 +14,7 @@ const props = defineProps({
     filters: { type: Object, required: true },
     technicianMaxBlockMinutes: { type: Number, default: 60 },
     accessProfileOptions: { type: Array, default: () => [] },
+    deviceTypeOptions: { type: Array, default: () => [] },
 });
 
 const page = usePage();
@@ -22,6 +23,7 @@ const isMultiRouter = computed(() => Boolean(page.props.routerContext?.is_all));
 
 const search = ref(props.filters.search || '');
 const status = ref(props.filters.status || 'all');
+const deviceType = ref(props.filters.device_type || 'all');
 const sort = ref(props.filters.sort || 'bandwidth');
 
 const modalMode = ref(null);
@@ -30,6 +32,7 @@ const editingDevice = ref(null);
 
 const editForm = useForm({
     custom_label: '',
+    device_type: '',
     is_protected: false,
 });
 
@@ -66,11 +69,41 @@ function isNetWatchManagedQueue(device) {
     return !device.queue_name || String(device.queue_name).toLowerCase().startsWith('netwatch-');
 }
 
+function deviceTypeIcon(type) {
+    return (
+        {
+            computer: Monitor,
+            phone: Smartphone,
+            access_point: Wifi,
+            switch: Network,
+            router: RouterIcon,
+            server: Server,
+            cctv: Camera,
+        }[type] || Cpu
+    );
+}
+
+function deviceTypeBadgeClass(type, source) {
+    const isEst = source === 'domain_estimate';
+    const border = isEst ? 'border border-dashed' : 'border';
+    const colors = {
+        computer: 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
+        phone: 'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-800/80 dark:bg-teal-950/60 dark:text-teal-200',
+        access_point: 'border-cyan-200 bg-cyan-50 text-cyan-800 dark:border-cyan-800/80 dark:bg-cyan-950/60 dark:text-cyan-200',
+        switch: 'border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-200',
+        router: 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-800/80 dark:bg-indigo-950/60 dark:text-indigo-200',
+        server: 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-blue-200',
+        cctv: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-200',
+    };
+
+    return `${border} ${colors[type] || 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300'}`;
+}
+
 function applyFilters() {
     devicesSort.resetSort();
     router.get(
         '/devices',
-        { search: search.value, status: status.value, sort: sort.value },
+        { search: search.value, status: status.value, device_type: deviceType.value, sort: sort.value },
         { preserveState: true, replace: true }
     );
 }
@@ -78,6 +111,7 @@ function applyFilters() {
 function openEdit(device) {
     editingDevice.value = device;
     editForm.custom_label = device.custom_label || '';
+    editForm.device_type = device.device_type_source === 'manual' ? device.device_type || '' : '';
     editForm.is_protected = device.is_protected;
 }
 
@@ -129,10 +163,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <input
                         v-model="search"
                         type="text"
-                        placeholder="Cari IP, MAC, hostname, label, atau Simple Queue (misal: VIP)..."
+                        placeholder="Cari IP, MAC, hostname, label, model, atau Simple Queue..."
                         class="w-full rounded-lg border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm dark:border-slate-700 dark:bg-slate-800"
                     />
                 </div>
+                <select
+                    v-model="deviceType"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    aria-label="Filter jenis perangkat"
+                    @change="applyFilters"
+                >
+                    <option value="all">Semua Jenis</option>
+                    <option v-for="opt in deviceTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                    <option value="unknown">Belum Terdeteksi</option>
+                </select>
                 <select
                     v-model="status"
                     class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
@@ -201,6 +245,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                         />
                                     </div>
                                     <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                                        <span
+                                            v-if="d.device_type_label"
+                                            :class="['inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold', deviceTypeBadgeClass(d.device_type, d.device_type_source)]"
+                                            :title="`Sumber: ${d.device_type_source_label || '-'}${d.device_model ? ` • Model: ${d.device_model}` : ''}`"
+                                        >
+                                            <component :is="deviceTypeIcon(d.device_type)" class="h-3 w-3 shrink-0" />
+                                            {{ d.device_type_source === 'domain_estimate' ? `~${d.device_type_label}` : d.device_type_label }}
+                                        </span>
+                                        <span
+                                            v-if="d.device_model"
+                                            class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                                            :title="`Model perangkat (LLDP/MNDP): ${d.device_model}`"
+                                        >
+                                            {{ d.device_model }}
+                                        </span>
                                         <span>Hostname: {{ d.hostname }}</span>
                                         <span
                                             v-if="d.simple_queue_group"
@@ -410,6 +469,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                             placeholder="Contoh: Laptop Bu Ani (Keuangan)"
                             class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
                         />
+                    </div>
+                    <div>
+                        <label class="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Jenis Perangkat</label>
+                        <select
+                            v-model="editForm.device_type"
+                            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                        >
+                            <option value="">Otomatis (Deteksi Neighbor / Label MikroTik / Domain)</option>
+                            <option v-for="opt in deviceTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                        </select>
+                        <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            Pilihan manual tidak akan ditimpa saat polling otomatis.
+                        </p>
                     </div>
                     <label class="flex items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
                         <input v-model="editForm.is_protected" type="checkbox" class="mt-0.5 rounded border-blue-400" />

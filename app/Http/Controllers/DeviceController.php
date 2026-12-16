@@ -31,6 +31,7 @@ class DeviceController extends Controller
         $routerIds = $routers->pluck('id')->all();
         $search = trim((string) $request->query('search', ''));
         $status = (string) $request->query('status', 'all');
+        $deviceType = (string) $request->query('device_type', 'all');
         $sortBy = (string) $request->query('sort', 'bandwidth');
         $direction = strtolower((string) $request->query('dir', 'desc')) === 'asc' ? 'asc' : 'desc';
 
@@ -48,8 +49,15 @@ class DeviceController extends Controller
                     ->orWhere('mac_address', 'like', "%{$search}%")
                     ->orWhere('hostname', 'like', "%{$search}%")
                     ->orWhere('custom_label', 'like', "%{$search}%")
+                    ->orWhere('device_model', 'like', "%{$search}%")
                     ->orWhere('simple_queue_group', 'like', "%{$search}%");
             });
+        }
+
+        if ($deviceType === 'unknown') {
+            $query->whereNull('device_type');
+        } elseif (in_array($deviceType, Device::deviceTypeValues(), true)) {
+            $query->where('device_type', $deviceType);
         }
 
         match ($status) {
@@ -103,6 +111,11 @@ class DeviceController extends Controller
                     'hostname' => $d->hostname ?? '-',
                     'custom_label' => $d->custom_label,
                     'display_name' => $d->displayName(),
+                    'device_type' => $d->device_type,
+                    'device_type_label' => $d->deviceTypeLabel(),
+                    'device_type_source' => $d->device_type_source,
+                    'device_type_source_label' => $d->deviceTypeSourceLabel(),
+                    'device_model' => $d->device_model,
                     'is_online' => $d->is_online,
                     'is_protected' => $d->is_protected,
                     'is_internet_allowed' => (bool) $d->is_internet_allowed,
@@ -130,11 +143,13 @@ class DeviceController extends Controller
             'filters' => [
                 'search' => $search,
                 'status' => $status,
+                'device_type' => $deviceType,
                 'sort' => $sortBy,
                 'dir' => $direction,
             ],
             'technicianMaxBlockMinutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
             'accessProfileOptions' => Device::accessProfileOptions(),
+            'deviceTypeOptions' => Device::deviceTypeOptions(),
         ]);
     }
 
@@ -145,17 +160,24 @@ class DeviceController extends Controller
         $data = $request->validate([
             'custom_label' => ['nullable', 'string', 'max:120'],
             'is_protected' => ['required', 'boolean'],
+            'device_type' => ['sometimes', 'nullable', 'string', 'in:'.implode(',', Device::deviceTypeValues())],
         ]);
 
         $before = [
             'custom_label' => $device->custom_label,
             'is_protected' => $device->is_protected,
+            'device_type' => $device->device_type,
         ];
 
         $updates = [
             'custom_label' => $data['custom_label'] ?: null,
             'is_protected' => $data['is_protected'],
         ];
+        if ($request->exists('device_type')) {
+            $chosenType = $data['device_type'] ?: null;
+            $updates['device_type'] = $chosenType;
+            $updates['device_type_source'] = $chosenType !== null ? Device::TYPE_SOURCE_MANUAL : null;
+        }
         if ($data['is_protected']) {
             $updates['dns_bypass_suspected'] = false;
         }
@@ -167,7 +189,11 @@ class DeviceController extends Controller
             targetType: 'device',
             targetLabel: "{$device->displayName()} [{$device->ip_address}]",
             beforeState: $before,
-            afterState: ['custom_label' => $device->custom_label, 'is_protected' => $device->is_protected],
+            afterState: [
+                'custom_label' => $device->custom_label,
+                'is_protected' => $device->is_protected,
+                'device_type' => $device->device_type,
+            ],
         );
 
         return back()->with('success', "Perangkat {$device->displayName()} berhasil diperbarui.");

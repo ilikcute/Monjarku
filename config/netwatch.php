@@ -10,15 +10,15 @@ return [
 
     // Polling & detection defaults (FR-03, FR-08, FR-09, FR-18)
     'default_polling_interval_seconds' => (int) env('NETWATCH_POLL_INTERVAL', 60),
-    'default_connection_read_limit' => (int) env('NETWATCH_CONNECTION_LIMIT', 2000),
+    'default_connection_read_limit' => (int) env('NETWATCH_CONNECTION_LIMIT', 4000),
     'default_session_timeout_minutes' => (int) env('NETWATCH_SESSION_TIMEOUT', 5),
     'large_download_bytes_threshold' => (int) env('NETWATCH_LARGE_DOWNLOAD_BYTES', 50 * 1024 * 1024),
     'isp_down_consecutive_failures' => (int) env('NETWATCH_ISP_DOWN_FAILURES', 3),
     'polling_stalled_minutes' => (int) env('NETWATCH_POLLING_STALLED_MINUTES', 5),
     'shared_dns_cache_max_entries' => (int) env('NETWATCH_SHARED_DNS_MAX', 10000),
     'unmatched_wan_min_bytes' => (int) env('NETWATCH_UNMATCHED_WAN_MIN_BYTES', 1024 * 1024),
-    'ptr_lookup_enabled' => (bool) env('NETWATCH_PTR_LOOKUP_ENABLED', false),
-    'ptr_max_lookups_per_poll' => (int) env('NETWATCH_PTR_MAX_PER_POLL', 2),
+    'ptr_lookup_enabled' => (bool) env('NETWATCH_PTR_LOOKUP_ENABLED', true),
+    'ptr_max_lookups_per_poll' => (int) env('NETWATCH_PTR_MAX_PER_POLL', 8),
 
     // Internal office DNS servers allowed to query upstream port 53 without triggering bypass alerts
     'trusted_dns_servers' => array_values(array_filter(array_map(
@@ -59,6 +59,19 @@ return [
         '91.108.4.0/22' => 'telegram.org',
         '91.108.8.0/22' => 'telegram.org',
         '91.108.56.0/22' => 'telegram.org',
+    ],
+
+    // Fallback provider CIDRs used only when DNS cache, TLS-SNI, and PTR all miss
+    'known_fallback_cidrs' => [
+        '142.250.0.0/15' => 'google-cdn.1e100.net',
+        '172.217.0.0/16' => 'google-cdn.1e100.net',
+        '173.194.0.0/16' => 'google-cdn.1e100.net',
+        '74.125.0.0/16' => 'google-cdn.1e100.net',
+        '57.144.0.0/14' => 'meta-cdn.fbcdn.net',
+        '157.240.0.0/16' => 'meta-cdn.fbcdn.net',
+        '31.13.64.0/18' => 'meta-cdn.fbcdn.net',
+        '104.16.0.0/12' => 'cloudflare.net',
+        '172.64.0.0/13' => 'cloudflare.net',
     ],
 
     // Known public DoH resolver IPs for DNS bypass detection & MikroTik setup script (FR-10)

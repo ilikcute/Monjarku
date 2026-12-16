@@ -608,6 +608,8 @@ it('syncs MikroTik Simple Queue group membership onto devices and protects manua
         'nw-cat-streaming' => [],
         'nw-cat-sosmed' => [],
     ]);
+    $mock->shouldReceive('lastAllowedComments')->andReturn([]);
+    $mock->shouldReceive('fetchNeighbors')->andReturn([]);
     $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
     app()->instance(MikroTikClient::class, $mock);
 
@@ -679,6 +681,8 @@ it('refreshes existing DoH bypass events hourly from nw-dns-bypass, auto-clears 
         'nw-cat-streaming' => [],
         'nw-cat-sosmed' => [],
     ]);
+    $mock->shouldReceive('lastAllowedComments')->andReturn([]);
+    $mock->shouldReceive('fetchNeighbors')->andReturn([]);
     $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
     app()->instance(MikroTikClient::class, $mock);
 
@@ -736,6 +740,8 @@ it('clears stale single-host queue limits when removed on MikroTik and preserves
     $failMock->shouldReceive('fetchDnsCache')->andReturn([]);
     $failMock->shouldReceive('fetchFirewallCounters')->andReturn([]);
     $failMock->shouldReceive('fetchAddressListIps')->andReturn([]);
+    $failMock->shouldReceive('lastAllowedComments')->andReturn([]);
+    $failMock->shouldReceive('fetchNeighbors')->andReturn([]);
     $failMock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
     app()->instance(MikroTikClient::class, $failMock);
 
@@ -765,6 +771,8 @@ it('clears stale single-host queue limits when removed on MikroTik and preserves
     $okMock->shouldReceive('fetchDnsCache')->andReturn([]);
     $okMock->shouldReceive('fetchFirewallCounters')->andReturn([]);
     $okMock->shouldReceive('fetchAddressListIps')->andReturn([]);
+    $okMock->shouldReceive('lastAllowedComments')->andReturn([]);
+    $okMock->shouldReceive('fetchNeighbors')->andReturn([]);
     $okMock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
     app()->instance(MikroTikClient::class, $okMock);
 
@@ -812,4 +820,270 @@ it('treats first active-connection fallback reading for a new device as baseline
     app(PollingService::class)->pollRouter($router->fresh());
     expect($dev->fresh()->current_rx_bps)->toBe(2_000_000);
     expect(DeviceTrafficSample::where('device_id', $dev->id)->count())->toBe(1);
+});
+
+it('tracks snapshot deltas after peak drop, rolls over sessions daily, ignores LAN/redirected DNS bypass, and records sample targets', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 238', 'host' => '172.31.253.238']);
+    $downloadCat = ServiceCategory::create([
+        'name' => 'Download Besar',
+        'slug' => 'download-besar',
+        'color' => '#7c3aed',
+        'domain_patterns' => [],
+        'is_active' => true,
+    ]);
+    $sosmedCat = ServiceCategory::create([
+        'name' => 'Media Sosial',
+        'slug' => 'sosmed',
+        'color' => '#ec4899',
+        'domain_patterns' => ['*.fbcdn.net', '*.facebook.com'],
+        'is_active' => true,
+    ]);
+    $otherCat = ServiceCategory::create([
+        'name' => 'Lainnya / Kerja',
+        'slug' => 'lainnya',
+        'color' => '#64748b',
+        'domain_patterns' => [],
+        'is_active' => true,
+    ]);
+
+    $apDevice = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.125.19',
+        'is_online' => true,
+        'dns_bypass_suspected' => true,
+    ]);
+    // Keep dns_bypass_suspected active via a recent event so clearStaleDnsBypassFlags retains it.
+    DnsBypassEvent::create([
+        'router_id' => $router->id,
+        'device_id' => $apDevice->id,
+        'source_ip' => '192.168.125.19',
+        'bypass_type' => DnsBypassEvent::TYPE_DOH,
+        'target_info' => 'MikroTik DoH/DoT Filter (nw-dns-bypass)',
+        'hit_count' => 1,
+        'first_detected_at' => now()->subMinutes(10),
+        'last_detected_at' => now()->subMinutes(10),
+    ]);
+
+    $normalDevice = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.125.59',
+        'is_online' => true,
+    ]);
+
+    $makePoll = function (array $connections) {
+        $m = Mockery::mock(MikroTikClient::class);
+        $m->shouldReceive('fetchResource')->andReturn(['cpu_load' => 4, 'memory_used_mb' => 90, 'memory_total_mb' => 1024, 'uptime' => '5d', 'version' => '6.49.24']);
+        $m->shouldReceive('fetchInterfaces')->andReturn([]);
+        $m->shouldReceive('fetchDhcpLeases')->andReturn([]);
+        $m->shouldReceive('fetchArpEntries')->andReturn([]);
+        $m->shouldReceive('fetchSimpleQueues')->andReturn([]);
+        $m->shouldReceive('fetchActiveConnections')->andReturn($connections);
+        $m->shouldReceive('fetchDnsCache')->andReturn([]);
+        $m->shouldReceive('fetchFirewallCounters')->andReturn([]);
+        $m->shouldReceive('fetchAddressListIps')->andReturn([
+            'nw-dns-bypass' => ['192.168.125.19'],
+        ]);
+        $m->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 9.0, 'packet_loss_percent' => 0]);
+
+        return $m;
+    };
+
+    // Poll 1: 100 MB unknown ISP cache + 50 MB LAN traffic (must be excluded) + Meta fallback CIDR + false-positive DNS probes on normalDevice.
+    app()->instance(MikroTikClient::class, $makePoll([
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '118.98.109.143', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 100_000_000, 'tx_bytes' => 1_000_000],
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '36.64.251.206', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 10_000_000, 'tx_bytes' => 500_000],
+        // Private LAN destination must NEVER be dumped into (domain tidak terpantau)
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '192.168.25.50', 'dst_port' => 8002, 'protocol' => 'tcp', 'rx_bytes' => 50_000_000, 'tx_bytes' => 5_000_000],
+        // Meta CIDR fallback when DNS & PTR are absent
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '57.144.24.145', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 8_000_000, 'tx_bytes' => 200_000],
+        // Internal AD DNS, NAT-redirected 8.8.8.8:53, and blocked 0-reply DoH must NOT flag normalDevice as DNS bypass
+        ['src_ip' => '192.168.125.59', 'dst_ip' => '192.168.25.246', 'dst_port' => 53, 'reply_src_ip' => '192.168.25.246', 'protocol' => 'udp', 'rx_bytes' => 500, 'tx_bytes' => 200],
+        ['src_ip' => '192.168.125.59', 'dst_ip' => '8.8.8.8', 'dst_port' => 53, 'reply_src_ip' => '172.31.253.238', 'protocol' => 'udp', 'rx_bytes' => 423, 'tx_bytes' => 236],
+        ['src_ip' => '192.168.125.59', 'dst_ip' => '1.1.1.1', 'dst_port' => 443, 'reply_src_ip' => '1.1.1.1', 'protocol' => 'tcp', 'rx_bytes' => 0, 'tx_bytes' => 60],
+    ]));
+    app(PollingService::class)->pollRouter($router);
+
+    expect($normalDevice->fresh()->dns_bypass_suspected)->toBeFalse();
+    expect(DnsBypassEvent::where('source_ip', '192.168.125.59')->exists())->toBeFalse();
+
+    $metaAct = DomainActivity::where('device_id', $apDevice->id)->where('domain', 'meta-cdn.fbcdn.net')->first();
+    expect($metaAct)->not->toBeNull();
+    expect($metaAct->service_category_id)->toBe($sosmedCat->id);
+
+    $unmon = DomainActivity::where('device_id', $apDevice->id)->where('domain', '(domain tidak terpantau)')->firstOrFail();
+    // Only public unresolved connections (100M + 10M = 110M), excluding the 50M private LAN connection.
+    expect($unmon->rx_bytes)->toBe(110_000_000);
+    expect($unmon->last_snapshot_rx_bytes)->toBe(110_000_000);
+    expect($unmon->sample_targets)->toBe('118.98.109.143:443, 36.64.251.206:443');
+    expect($unmon->service_category_id)->toBe($downloadCat->id);
+
+    // Poll 2: old 100M connection closes; new 15M connection opens -> snapshot resets down to 15M without losing cumulative total.
+    app()->instance(MikroTikClient::class, $makePoll([
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '36.92.234.77', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 15_000_000, 'tx_bytes' => 200_000],
+    ]));
+    app(PollingService::class)->pollRouter($router->fresh());
+
+    $unmon->refresh();
+    expect($unmon->rx_bytes)->toBe(110_000_000);
+    expect($unmon->last_snapshot_rx_bytes)->toBe(15_000_000);
+    expect($unmon->rx_bps)->toBe(0);
+
+    // Poll 3: new connection grows 15M -> 30M (+15MB in 60s = 2 Mbps) -> must NOT freeze at 0 bps!
+    app()->instance(MikroTikClient::class, $makePoll([
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '36.92.234.77', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 30_000_000, 'tx_bytes' => 400_000],
+    ]));
+    app(PollingService::class)->pollRouter($router->fresh());
+
+    $unmon->refresh();
+    expect($unmon->rx_bytes)->toBe(125_000_000);
+    expect($unmon->last_snapshot_rx_bytes)->toBe(30_000_000);
+    expect($unmon->rx_bps)->toBe(2_000_000);
+    expect($unmon->sample_targets)->toBe('36.92.234.77:443');
+
+    // Poll 4: simulate yesterday's started_at -> daily rollover closes old session and counts only +6MB delta on the new day.
+    $unmon->update(['started_at' => now()->subDay()]);
+    app()->instance(MikroTikClient::class, $makePoll([
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '36.92.234.77', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 36_000_000, 'tx_bytes' => 500_000],
+    ]));
+    app(PollingService::class)->pollRouter($router->fresh());
+
+    expect($unmon->fresh()->status)->toBe('ended');
+    $todaySession = DomainActivity::where('device_id', $apDevice->id)
+        ->where('domain', '(domain tidak terpantau)')
+        ->where('status', 'active')
+        ->firstOrFail();
+    expect($todaySession->id)->not->toBe($unmon->id);
+    expect($todaySession->rx_bytes)->toBe(6_000_000);
+    expect($todaySession->last_snapshot_rx_bytes)->toBe(36_000_000);
+    expect($todaySession->service_category_id)->toBe($otherCat->id);
+});
+
+it('classifies devices by priority (manual > neighbor > ALLOWED-INTERNET comment > strict OS domain) and supports device_type filter', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+
+    $manualDev = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.10',
+        'device_type' => Device::TYPE_COMPUTER,
+        'device_type_source' => Device::TYPE_SOURCE_MANUAL,
+        'is_online' => true,
+    ]);
+
+    $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '3d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('lastQueueGroups')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        // Windows PC (strict windowsupdate.com)
+        ['src_ip' => '192.168.25.60', 'dst_ip' => '13.107.4.50', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 500_000, 'tx_bytes' => 50_000],
+        // Android Phone (strict miui.com)
+        ['src_ip' => '192.168.25.61', 'dst_ip' => '47.74.1.10', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 500_000, 'tx_bytes' => 50_000],
+        // Generic googleapis.com only -> MUST stay null (desktop Chrome hits googleapis too)
+        ['src_ip' => '192.168.25.62', 'dst_ip' => '172.217.112.4', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 500_000, 'tx_bytes' => 50_000],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([
+        '13.107.4.50' => 'fe2.update.microsoft.com',
+        '47.74.1.10' => 'api.account.xiaomi.com',
+        '172.217.112.4' => 'www.googleapis.com',
+    ]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'ALLOWED-INTERNET' => ['192.168.25.10', '192.168.25.20', '192.168.25.50', '192.168.25.179', '192.168.25.222'],
+    ]);
+    $mock->shouldReceive('lastAllowedComments')->andReturn([
+        '192.168.25.10' => 'WIFI OVERRIDE TEST', // Must NOT overwrite manual type!
+        '192.168.25.20' => 'WIFI VIP BM (RYUJIE)',
+        '192.168.25.50' => 'SERVER CABANG',
+        '192.168.25.179' => 'PC CCTV BU ERNI', // "PC" beats "CCTV" -> computer
+        '192.168.25.222' => 'DVR CCTV COLLECT',
+    ]);
+    $mock->shouldReceive('fetchNeighbors')->andReturn([
+        [
+            'ip' => '192.168.25.250',
+            'mac' => '80:30:E0:62:1D:79',
+            'identity' => 'YOG-IDM-A01-DISTI-03',
+            'platform' => null,
+            'board' => null,
+            'system_description' => 'HP J9776A 2530-24G Switch, revision YA.16.06.0006',
+        ],
+        [
+            'ip' => '192.168.25.175',
+            'mac' => '6C:3B:6B:C0:A6:A9',
+            'identity' => 'RB_IPP_YOG',
+            'platform' => 'MikroTik',
+            'board' => 'RB951Ui-2HnD',
+            'system_description' => null,
+        ],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 8.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    // Priority 1: Manual Admin type preserved even when MikroTik comment says WIFI.
+    expect($manualDev->fresh()->device_type)->toBe(Device::TYPE_COMPUTER);
+    expect($manualDev->fresh()->device_type_source)->toBe(Device::TYPE_SOURCE_MANUAL);
+    expect($manualDev->fresh()->hostname)->toBe('WIFI OVERRIDE TEST');
+
+    // Priority 2: L2 Neighbors identified as Switch & Access Point with real model & MAC.
+    $switch = Device::where('ip_address', '192.168.25.250')->firstOrFail();
+    expect($switch->device_type)->toBe(Device::TYPE_SWITCH);
+    expect($switch->device_type_source)->toBe(Device::TYPE_SOURCE_NEIGHBOR);
+    expect($switch->device_model)->toBe('HP J9776A 2530-24G Switch');
+    expect($switch->mac_address)->toBe('80:30:E0:62:1D:79');
+
+    $rbAp = Device::where('ip_address', '192.168.25.175')->firstOrFail();
+    expect($rbAp->device_type)->toBe(Device::TYPE_ACCESS_POINT);
+    expect($rbAp->device_model)->toBe('MikroTik RB951Ui-2HnD');
+
+    // Priority 3: ALLOWED-INTERNET comment backfills hostname & classifies accurately.
+    expect(Device::where('ip_address', '192.168.25.20')->firstOrFail())
+        ->hostname->toBe('WIFI VIP BM (RYUJIE)')
+        ->device_type->toBe(Device::TYPE_ACCESS_POINT)
+        ->device_type_source->toBe(Device::TYPE_SOURCE_COMMENT);
+    expect(Device::where('ip_address', '192.168.25.50')->firstOrFail())
+        ->device_type->toBe(Device::TYPE_SERVER);
+    expect(Device::where('ip_address', '192.168.25.179')->firstOrFail())
+        ->device_type->toBe(Device::TYPE_COMPUTER);
+    expect(Device::where('ip_address', '192.168.25.222')->firstOrFail())
+        ->device_type->toBe(Device::TYPE_CCTV);
+
+    // Priority 4: Strict OS domain estimate distinguishes PC vs Phone without false-flagging googleapis.
+    expect(Device::where('ip_address', '192.168.25.60')->firstOrFail())
+        ->device_type->toBe(Device::TYPE_COMPUTER)
+        ->device_type_source->toBe(Device::TYPE_SOURCE_DOMAIN);
+    expect(Device::where('ip_address', '192.168.25.61')->firstOrFail())
+        ->device_type->toBe(Device::TYPE_PHONE)
+        ->device_type_source->toBe(Device::TYPE_SOURCE_DOMAIN);
+    expect(Device::where('ip_address', '192.168.25.62')->firstOrFail()->device_type)->toBeNull();
+
+    // Admin can filter by device_type and manually override device_type via PATCH /devices/{device}.
+    $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
+    actingAs($admin)
+        ->get('/devices?device_type=switch')
+        ->assertOk()
+        ->assertInertia(fn ($page) => $page
+            ->where('devices.data.0.ip_address', '192.168.25.250')
+            ->where('devices.data.0.device_type', 'switch')
+        );
+
+    $phoneDev = Device::where('ip_address', '192.168.25.61')->firstOrFail();
+    actingAs($admin)
+        ->patch("/devices/{$phoneDev->id}", [
+            'custom_label' => 'HP Operasional Gudang',
+            'device_type' => Device::TYPE_PHONE,
+            'is_protected' => false,
+        ])
+        ->assertRedirect();
+
+    expect($phoneDev->fresh()->device_type)->toBe(Device::TYPE_PHONE);
+    expect($phoneDev->fresh()->device_type_source)->toBe(Device::TYPE_SOURCE_MANUAL);
 });

@@ -42,7 +42,7 @@ function makeFormDefaults(src) {
         wan_capacity_mbps: src.wan_capacity_mbps || 100,
         monitored_interfaces: src.monitored_interfaces || 'ether1',
         isp_ping_targets: src.isp_ping_targets || '8.8.8.8, 1.1.1.1',
-        connection_read_limit: src.connection_read_limit || 500,
+        connection_read_limit: src.connection_read_limit || 4000,
         polling_interval_seconds: src.polling_interval_seconds || 60,
         session_timeout_minutes: src.session_timeout_minutes || 5,
         technician_max_block_minutes: src.technician_max_block_minutes || 60,
@@ -496,7 +496,7 @@ async function copyScript() {
                     </div>
                     <div>
                         <label class="mb-1 block text-xs font-medium">Batas Koneksi Dibaca / Siklus</label>
-                        <input v-model.number="form.connection_read_limit" type="number" min="50" max="5000" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" required />
+                        <input v-model.number="form.connection_read_limit" type="number" min="50" max="10000" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" required />
                     </div>
                     <div>
                         <label class="mb-1 block text-xs font-medium">Maks. Blokir Sementara Teknisi (menit)</label>

@@ -89,6 +89,9 @@ class PollingService
                 $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
                 $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
                 $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
+                $allowedComments = $this->client instanceof RouterOsV6Client ? ($this->client->lastAllowedComments($router) ?? []) : [];
+                $neighbors = $this->safeFetchNeighbors($router);
+                $this->syncDeviceIdentitiesAndTypes($router, $neighbors, $allowedComments, $connections, $devicesByIp, $now);
                 $this->pollIspTargets($router, $now);
 
                 $this->alerts->evaluate($router->fresh());
@@ -421,7 +424,7 @@ class PollingService
     }
 
     /**
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip?: ?string, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<string, string>  $dnsCache
      * @param  array<string, string>  $categoryIpMap
      * @param  array<string, Device>  $devicesByIp
@@ -441,16 +444,39 @@ class PollingService
         $largeDownloadCategory = $categoriesBySlug->get('download-besar');
         $largeBytesThreshold = (int) config('netwatch.large_download_bytes_threshold', 50 * 1024 * 1024);
         $interval = max(1, $router->polling_interval_seconds);
+        $tz = (string) config('netwatch.timezone', 'Asia/Jakarta');
+        $todayDate = $now->copy()->timezone($tz)->toDateString();
 
         $grouped = $this->groupConnectionsByDomain($connections, $dnsCache, $categoryIpMap, $devicesByIp);
 
-        // Preload active sessions in a single query to avoid N+1 lookups per domain.
+        // Preload active sessions in a single query; roll over prior-day sessions at midnight so daily totals stay accurate.
         /** @var Collection<int, DomainActivity> $activeSessionRows */
         $activeSessionRows = DomainActivity::query()
             ->where('router_id', $router->id)
             ->where('status', 'active')
             ->get();
-        $activeSessions = $activeSessionRows->keyBy(fn (DomainActivity $a) => "{$a->device_id}|{$a->domain}");
+
+        $activeSessions = collect();
+        $rolledSnapshots = [];
+        foreach ($activeSessionRows as $row) {
+            $rowKey = "{$row->device_id}|{$row->domain}";
+            if ($row->started_at->copy()->timezone($tz)->toDateString() !== $todayDate) {
+                $hasSnap = $row->last_snapshot_rx_bytes > 0 || $row->last_snapshot_tx_bytes > 0;
+                $rolledSnapshots[$rowKey] = [
+                    'rx' => $hasSnap ? $row->last_snapshot_rx_bytes : $row->rx_bytes,
+                    'tx' => $hasSnap ? $row->last_snapshot_tx_bytes : $row->tx_bytes,
+                ];
+                $row->update([
+                    'status' => 'ended',
+                    'ended_at' => $row->last_seen_at,
+                    'rx_bps' => 0,
+                    'tx_bps' => 0,
+                ]);
+
+                continue;
+            }
+            $activeSessions->put($rowKey, $row);
+        }
 
         foreach ($grouped as $key => $item) {
             $device = $item['device'];
@@ -459,13 +485,35 @@ class PollingService
             /** @var DomainActivity|null $session */
             $session = $activeSessions->get($key);
 
-            $rxDelta = $session ? ($this->calculator->calculateDeltaBytes($session->rx_bytes, $item['rx_bytes']) ?? 0) : $item['rx_bytes'];
-            $txDelta = $session ? ($this->calculator->calculateDeltaBytes($session->tx_bytes, $item['tx_bytes']) ?? 0) : $item['tx_bytes'];
-            $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
-            $txBps = $this->calculator->calculateBps($txDelta, $interval);
+            if ($session) {
+                $hasSnap = $session->last_snapshot_rx_bytes > 0 || $session->last_snapshot_tx_bytes > 0;
+                $prevSnapRx = $hasSnap ? $session->last_snapshot_rx_bytes : $session->rx_bytes;
+                $prevSnapTx = $hasSnap ? $session->last_snapshot_tx_bytes : $session->tx_bytes;
+                $rxDelta = $this->calculator->calculateDeltaBytes($prevSnapRx, $item['rx_bytes']) ?? 0;
+                $txDelta = $this->calculator->calculateDeltaBytes($prevSnapTx, $item['tx_bytes']) ?? 0;
+                $elapsed = max($interval, (int) $session->last_seen_at->diffInSeconds($now));
+                $newRxBytes = $session->rx_bytes + $rxDelta;
+                $newTxBytes = $session->tx_bytes + $txDelta;
+            } elseif (isset($rolledSnapshots[$key])) {
+                // After midnight rollover, count only incremental bytes on connections that stayed open overnight.
+                $rxDelta = $this->calculator->calculateDeltaBytes($rolledSnapshots[$key]['rx'], $item['rx_bytes']) ?? 0;
+                $txDelta = $this->calculator->calculateDeltaBytes($rolledSnapshots[$key]['tx'], $item['tx_bytes']) ?? 0;
+                $elapsed = $interval;
+                $newRxBytes = $rxDelta;
+                $newTxBytes = $txDelta;
+            } else {
+                $rxDelta = $item['rx_bytes'];
+                $txDelta = $item['tx_bytes'];
+                $elapsed = $interval;
+                $newRxBytes = $item['rx_bytes'];
+                $newTxBytes = $item['tx_bytes'];
+            }
+
+            $rxBps = $this->calculator->calculateBps($rxDelta, $elapsed);
+            $txBps = $this->calculator->calculateBps($txDelta, $elapsed);
 
             // Match explicit service category first; only promote generic/unclassified traffic to "Download Besar" (FR-08).
-            $totalBytes = max($item['rx_bytes'] + $item['tx_bytes'], $session ? ($session->rx_bytes + $session->tx_bytes) : 0);
+            $totalBytes = $newRxBytes + $newTxBytes;
             $matchedCategory = $item['forced_slug'] !== null
                 ? ($categoriesBySlug->get($item['forced_slug']) ?? $this->calculator->matchDomainCategory($domain, $categories))
                 : $this->calculator->matchDomainCategory($domain, $categories);
@@ -478,8 +526,11 @@ class PollingService
             if ($session) {
                 $session->update([
                     'service_category_id' => $category?->id,
-                    'rx_bytes' => max($session->rx_bytes, $item['rx_bytes']),
-                    'tx_bytes' => max($session->tx_bytes, $item['tx_bytes']),
+                    'sample_targets' => $item['sample_targets'] ?? $session->sample_targets,
+                    'rx_bytes' => $newRxBytes,
+                    'tx_bytes' => $newTxBytes,
+                    'last_snapshot_rx_bytes' => $item['rx_bytes'],
+                    'last_snapshot_tx_bytes' => $item['tx_bytes'],
                     'rx_bps' => $rxBps,
                     'tx_bps' => $txBps,
                     'last_seen_at' => $now,
@@ -490,10 +541,13 @@ class PollingService
                     'device_id' => $device->id,
                     'service_category_id' => $category?->id,
                     'domain' => $domain,
+                    'sample_targets' => $item['sample_targets'],
                     'is_cdn_estimate' => ! $item['unmonitored'] && $this->calculator->isCdnDomain($domain),
                     'is_dns_unmonitored' => $item['unmonitored'],
-                    'rx_bytes' => $item['rx_bytes'],
-                    'tx_bytes' => $item['tx_bytes'],
+                    'rx_bytes' => $newRxBytes,
+                    'tx_bytes' => $newTxBytes,
+                    'last_snapshot_rx_bytes' => $item['rx_bytes'],
+                    'last_snapshot_tx_bytes' => $item['tx_bytes'],
                     'rx_bps' => $rxBps,
                     'tx_bps' => $txBps,
                     'started_at' => $now,
@@ -521,11 +575,11 @@ class PollingService
      * Resolve each active connection's domain/category via DNS, TLS address-list, game ports, CIDR, or optional PTR
      * and aggregate bytes per [device_id, domain] (FR-09).
      *
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip?: ?string, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<string, string>  $dnsCache
      * @param  array<string, string>  $categoryIpMap
      * @param  array<string, Device>  $devicesByIp
-     * @return array<string, array{device: Device, domain: string, forced_slug: ?string, unmonitored: bool, rx_bytes: int, tx_bytes: int}>
+     * @return array<string, array{device: Device, domain: string, forced_slug: ?string, unmonitored: bool, sample_targets: ?string, rx_bytes: int, tx_bytes: int}>
      */
     private function groupConnectionsByDomain(
         array $connections,
@@ -534,14 +588,15 @@ class PollingService
         array $devicesByIp,
     ): array {
         $unmatchedMinBytes = (int) config('netwatch.unmatched_wan_min_bytes', 1024 * 1024);
-        $ptrEnabled = (bool) config('netwatch.ptr_lookup_enabled', false) && ! app()->runningUnitTests();
-        $ptrMaxLookups = max(0, (int) config('netwatch.ptr_max_lookups_per_poll', 2));
+        $ptrEnabled = (bool) config('netwatch.ptr_lookup_enabled', true) && ! app()->runningUnitTests();
+        $ptrMaxLookups = max(0, (int) config('netwatch.ptr_max_lookups_per_poll', 8));
         $ptrCache = $ptrEnabled ? (array) Cache::get('netwatch:ptr_cache', []) : [];
         $ptrDirty = false;
         $ptrLookups = 0;
-        $ptrDeadline = microtime(true) + 2.0;
+        $ptrDeadline = microtime(true) + 2.5;
 
         $grouped = [];
+        $targetBytesByKey = [];
         foreach ($connections as $conn) {
             $device = $devicesByIp[$conn['src_ip']] ?? null;
             if (! $device) {
@@ -557,6 +612,7 @@ class PollingService
             $domain = ($conn['tls_host'] ?? null) ?: ($dnsCache[$dstIp] ?? null);
             $forcedSlug = null;
             $unmonitored = false;
+            $recordTargetSample = false;
 
             if ($domain === null && isset($categoryIpMap[$dstIp])) {
                 $forcedSlug = $categoryIpMap[$dstIp];
@@ -577,7 +633,7 @@ class PollingService
                 $domain = $this->calculator->matchKnownServiceCidr($dstIp);
             }
 
-            if ($domain === null && $ptrEnabled && $isPublicDst && $connTotalBytes >= 512 * 1024) {
+            if ($domain === null && $ptrEnabled && $isPublicDst && $connTotalBytes >= 256 * 1024) {
                 if (array_key_exists($dstIp, $ptrCache)) {
                     $domain = $ptrCache[$dstIp] ?: null;
                 } elseif ($ptrLookups < $ptrMaxLookups && microtime(true) < $ptrDeadline) {
@@ -592,12 +648,22 @@ class PollingService
                 }
             }
 
+            if ($domain === null && $isPublicDst) {
+                $domain = $this->calculator->matchProviderFallbackCidr($dstIp);
+            }
+
             if ($domain === null) {
+                if (! $isPublicDst || $connTotalBytes <= 0) {
+                    continue;
+                }
+
                 if ($device->dns_bypass_suspected) {
                     $domain = '(domain tidak terpantau)';
                     $unmonitored = true;
-                } elseif ($isPublicDst && $connTotalBytes >= $unmatchedMinBytes) {
+                    $recordTargetSample = true;
+                } elseif ($connTotalBytes >= $unmatchedMinBytes) {
                     $domain = '(trafik-ip-langsung)';
+                    $recordTargetSample = true;
                 } else {
                     continue;
                 }
@@ -613,6 +679,7 @@ class PollingService
                     'domain' => $domain,
                     'forced_slug' => $forcedSlug,
                     'unmonitored' => $unmonitored,
+                    'sample_targets' => null,
                     'rx_bytes' => 0,
                     'tx_bytes' => 0,
                 ];
@@ -621,6 +688,16 @@ class PollingService
             }
             $grouped[$key]['rx_bytes'] += $conn['rx_bytes'];
             $grouped[$key]['tx_bytes'] += $conn['tx_bytes'];
+
+            if ($recordTargetSample) {
+                $endpoint = $dstPort > 0 ? "{$dstIp}:{$dstPort}" : $dstIp;
+                $targetBytesByKey[$key][$endpoint] = ($targetBytesByKey[$key][$endpoint] ?? 0) + $connTotalBytes;
+            }
+        }
+
+        foreach ($targetBytesByKey as $key => $endpoints) {
+            arsort($endpoints);
+            $grouped[$key]['sample_targets'] = mb_substr(implode(', ', array_slice(array_keys($endpoints), 0, 3)), 0, 250);
         }
 
         if ($ptrDirty) {
@@ -726,7 +803,7 @@ class PollingService
     /**
      * Detect per-device DNS bypass directly from active connection destinations (Port 53/853/known DoH).
      *
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip?: ?string, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<string, Device>  $devicesByIp
      */
     private function detectConnectionDnsBypass(
@@ -744,13 +821,22 @@ class PollingService
                 continue;
             }
 
+            // Internal/private DNS servers (e.g. office AD DNS) are never public DNS bypasses.
+            if (! $this->isPublicIpv4($conn['dst_ip'])) {
+                continue;
+            }
+
             $device = $devicesByIp[$conn['src_ip']] ?? null;
             $isTrustedDnsResolver = isset($trustedDns[$conn['src_ip']]) || ($device !== null && $device->is_protected);
+            $replySrcIp = $conn['reply_src_ip'] ?? null;
+            // MikroTik dstnat redirect answers port 53 locally (reply-src-address is the router/private IP).
+            $redirectedLocally = is_string($replySrcIp) && $replySrcIp !== '' && ! $this->isPublicIpv4($replySrcIp);
+            $hasReply = $conn['rx_bytes'] > 0;
 
             $bypassType = match (true) {
-                $conn['dst_port'] === 853 => DnsBypassEvent::TYPE_DOT,
-                $conn['dst_port'] === 53 && $conn['dst_ip'] !== $router->host && ! $isTrustedDnsResolver => DnsBypassEvent::TYPE_PUBLIC_DNS,
-                $conn['dst_port'] === 443 && in_array($conn['dst_ip'], $knownDohIps, true) => DnsBypassEvent::TYPE_DOH,
+                $conn['dst_port'] === 853 && $hasReply => DnsBypassEvent::TYPE_DOT,
+                $conn['dst_port'] === 53 && $conn['dst_ip'] !== $router->host && ! $redirectedLocally && ! isset($trustedDns[$conn['dst_ip']]) && ! $isTrustedDnsResolver => DnsBypassEvent::TYPE_PUBLIC_DNS,
+                $conn['dst_port'] === 443 && $hasReply && in_array($conn['dst_ip'], $knownDohIps, true) => DnsBypassEvent::TYPE_DOH,
                 default => null,
             };
 
@@ -1163,6 +1249,295 @@ class PollingService
                 }
             }
         }
+    }
+
+    /**
+     * @return array<int, array{ip: string, mac: ?string, identity: ?string, platform: ?string, board: ?string, system_description: ?string}>
+     */
+    private function safeFetchNeighbors(Router $router): array
+    {
+        if (! $this->client instanceof RouterOsV6Client) {
+            return [];
+        }
+
+        try {
+            return $this->client->fetchNeighbors($router);
+        } catch (Throwable $e) {
+            Log::warning("NetWatch polling sub-collector [neighbors] gagal untuk router {$router->name}: {$e->getMessage()}");
+
+            return [];
+        }
+    }
+
+    /**
+     * Enrich device hostnames/MAC/models and classify device types using priority:
+     * Manual Admin (preserved) > L2 Neighbor (LLDP/CDP/MNDP) > MikroTik ALLOWED-INTERNET comment > Strict OS domain estimate.
+     *
+     * @param  array<int, array{ip: string, mac: ?string, identity: ?string, platform: ?string, board: ?string, system_description: ?string}>  $neighbors
+     * @param  array<string, string>  $allowedComments
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip?: ?string, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function syncDeviceIdentitiesAndTypes(
+        Router $router,
+        array $neighbors,
+        array $allowedComments,
+        array $connections,
+        array &$devicesByIp,
+        Carbon $now,
+    ): void {
+        /** @var Collection<string, Device> $devices */
+        $devices = Device::query()->where('router_id', $router->id)->get()->keyBy('ip_address');
+
+        // Priority 2: Live L2 Neighbors (Managed Switch, Router, MikroTik AP, and LLDP MAC enrichment).
+        if ($neighbors !== []) {
+            $otherRouterIps = array_fill_keys(
+                Device::query()->where('router_id', '!=', $router->id)->pluck('ip_address')->all(),
+                true
+            );
+
+            foreach ($neighbors as $neighbor) {
+                $ip = $neighbor['ip'];
+                if ($ip === $router->host || ! $this->isPrivateLanIp($ip)) {
+                    continue;
+                }
+
+                [$type, $model] = $this->classifyNeighbor($neighbor);
+                /** @var Device|null $device */
+                $device = $devices->get($ip);
+
+                if (! $device) {
+                    // Only register an unseen L2 neighbor once (avoid triplicating shared switches across all 3 routers).
+                    if ($type === null || isset($otherRouterIps[$ip])) {
+                        continue;
+                    }
+                    $device = Device::create([
+                        'router_id' => $router->id,
+                        'ip_address' => $ip,
+                        'mac_address' => $neighbor['mac'],
+                        'hostname' => $neighbor['identity'],
+                        'device_type' => $type,
+                        'device_type_source' => Device::TYPE_SOURCE_NEIGHBOR,
+                        'device_model' => $model,
+                        'is_online' => true,
+                        'last_seen_at' => $now,
+                    ]);
+                    $devices->put($ip, $device);
+                    $devicesByIp[$ip] = $device;
+
+                    continue;
+                }
+
+                $updates = [];
+                if (blank($device->mac_address) && filled($neighbor['mac'])) {
+                    $updates['mac_address'] = $neighbor['mac'];
+                }
+                if (blank($device->hostname) && filled($neighbor['identity'])) {
+                    $updates['hostname'] = $neighbor['identity'];
+                }
+                if (filled($model) && $device->device_model !== $model) {
+                    $updates['device_model'] = $model;
+                }
+                if ($type !== null && $device->device_type_source !== Device::TYPE_SOURCE_MANUAL) {
+                    if ($device->device_type !== $type || $device->device_type_source !== Device::TYPE_SOURCE_NEIGHBOR) {
+                        $updates['device_type'] = $type;
+                        $updates['device_type_source'] = Device::TYPE_SOURCE_NEIGHBOR;
+                    }
+                }
+                if ($updates !== []) {
+                    $device->update($updates);
+                    if (isset($devicesByIp[$ip])) {
+                        $devicesByIp[$ip]->fill($updates);
+                    }
+                }
+            }
+        }
+
+        // Priority 3: ALLOWED-INTERNET comments from MikroTik (hostname backfill + deterministic keyword classification).
+        foreach ($devices as $ip => $device) {
+            $comment = $allowedComments[$ip] ?? null;
+            $updates = [];
+
+            if ($comment !== null && blank($device->hostname)) {
+                $updates['hostname'] = $comment;
+            }
+
+            $lockedSource = in_array($device->device_type_source, [Device::TYPE_SOURCE_MANUAL, Device::TYPE_SOURCE_NEIGHBOR], true);
+            if (! $lockedSource) {
+                $labelSource = $comment ?? $device->hostname;
+                $commentType = $this->classifyFromLabel($labelSource, $device->simple_queue_group);
+                if ($commentType !== null && ($device->device_type !== $commentType || $device->device_type_source !== Device::TYPE_SOURCE_COMMENT)) {
+                    $updates['device_type'] = $commentType;
+                    $updates['device_type_source'] = Device::TYPE_SOURCE_COMMENT;
+                } elseif ($commentType === null && $device->device_type_source === Device::TYPE_SOURCE_COMMENT) {
+                    $updates['device_type'] = null;
+                    $updates['device_type_source'] = null;
+                }
+            }
+
+            if ($updates !== []) {
+                $device->update($updates);
+                if (isset($devicesByIp[$ip])) {
+                    $devicesByIp[$ip]->fill($updates);
+                }
+            }
+        }
+
+        // Priority 4: Strict OS/IoT domain fingerprint estimate (single batch query, never overwrites higher sources).
+        $eligible = $devices->filter(fn (Device $d) => $d->device_type_source === null || $d->device_type_source === Device::TYPE_SOURCE_DOMAIN);
+        if ($eligible->isEmpty()) {
+            return;
+        }
+
+        $connCountByIp = [];
+        foreach ($connections as $conn) {
+            $src = $conn['src_ip'];
+            $connCountByIp[$src] = ($connCountByIp[$src] ?? 0) + 1;
+        }
+
+        $domainsByDeviceId = [];
+        $rows = DomainActivity::query()
+            ->where('router_id', $router->id)
+            ->whereIn('device_id', $eligible->pluck('id')->all())
+            ->where('last_seen_at', '>=', $now->copy()->subDays(7))
+            ->select(['device_id', 'domain'])
+            ->distinct()
+            ->get();
+
+        foreach ($rows as $row) {
+            $domainsByDeviceId[(int) $row->device_id][] = strtolower((string) $row->domain);
+        }
+
+        foreach ($eligible as $device) {
+            $domains = $domainsByDeviceId[(int) $device->id] ?? [];
+            $connCount = $connCountByIp[$device->ip_address] ?? 0;
+            $estimated = $this->classifyFromDomains($domains, $connCount);
+
+            if ($estimated !== null && ($device->device_type !== $estimated || $device->device_type_source !== Device::TYPE_SOURCE_DOMAIN)) {
+                $device->update([
+                    'device_type' => $estimated,
+                    'device_type_source' => Device::TYPE_SOURCE_DOMAIN,
+                ]);
+                if (isset($devicesByIp[$device->ip_address])) {
+                    $devicesByIp[$device->ip_address]->fill([
+                        'device_type' => $estimated,
+                        'device_type_source' => Device::TYPE_SOURCE_DOMAIN,
+                    ]);
+                }
+            } elseif ($estimated === null && $device->device_type_source === Device::TYPE_SOURCE_DOMAIN) {
+                $device->update([
+                    'device_type' => null,
+                    'device_type_source' => null,
+                ]);
+                if (isset($devicesByIp[$device->ip_address])) {
+                    $devicesByIp[$device->ip_address]->fill([
+                        'device_type' => null,
+                        'device_type_source' => null,
+                    ]);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param  array{ip: string, mac: ?string, identity: ?string, platform: ?string, board: ?string, system_description: ?string}  $neighbor
+     * @return array{0: ?string, 1: ?string}
+     */
+    private function classifyNeighbor(array $neighbor): array
+    {
+        $platform = (string) ($neighbor['platform'] ?? '');
+        $board = (string) ($neighbor['board'] ?? '');
+        $identity = (string) ($neighbor['identity'] ?? '');
+        $sysDesc = (string) ($neighbor['system_description'] ?? '');
+
+        $model = null;
+        if (strcasecmp($platform, 'MikroTik') === 0 && $board !== '') {
+            $model = "MikroTik {$board}";
+        } elseif ($sysDesc !== '') {
+            $cleanDesc = preg_replace('/(,?\s*revision\b.*|\s*Software Version\b.*|\s*Copyright\b.*)$/i', '', $sysDesc) ?? $sysDesc;
+            $model = mb_substr(trim($cleanDesc), 0, 120) ?: null;
+        } elseif ($board !== '') {
+            $model = mb_substr($board, 0, 120);
+        }
+
+        $haystack = strtolower(trim("{$platform} {$board} {$identity} {$sysDesc}"));
+        if ($haystack === '') {
+            return [null, $model];
+        }
+
+        $type = match (true) {
+            (bool) preg_match('/\b(switch|sw[_-]|crs\d|css\d|catalyst|procurve|disti)\b/i', $haystack) => Device::TYPE_SWITCH,
+            (bool) preg_match('/\b(rb951|rb941|hap|cap|wap|audience|unifi|uap|eap\d|wifi|2hnd|5ac)\b/i', $haystack) => Device::TYPE_ACCESS_POINT,
+            str_contains($haystack, 'mikrotik') || (bool) preg_match('/\b(router|ccr\d|rb\d{3,4}|gateway)\b/i', $haystack) => Device::TYPE_ROUTER,
+            default => null,
+        };
+
+        return [$type, $model];
+    }
+
+    private function classifyFromLabel(?string $label, ?string $queueGroup): ?string
+    {
+        $text = trim((string) $label);
+        $group = strtolower(trim((string) $queueGroup));
+
+        if ($text !== '') {
+            $isStaffWorkstation = (bool) preg_match('/\b(adm|spv|mgr|pc|laptop|komputer|desktop|nb|notebook|staff|staf)\b/i', $text);
+            $matched = match (true) {
+                (bool) preg_match('/\b(dvr|nvr)\b/i', $text) => Device::TYPE_CCTV,
+                (bool) preg_match('/\b(server|svr|nas|iis|virtual|vm|esxi|proxmox|erp|db|dns|backup)\b/i', $text) => Device::TYPE_SERVER,
+                (bool) preg_match('/\b(switch|switch\s*hub)\b/i', $text) => Device::TYPE_SWITCH,
+                (bool) preg_match('/\b(wifi|ap|access\s*point|hotspot|ruang\s+met+ing|rb)\b/i', $text) => Device::TYPE_ACCESS_POINT,
+                (bool) preg_match('/\b(pc|laptop|komputer|desktop|nb|notebook)\b/i', $text) => Device::TYPE_COMPUTER,
+                ! $isStaffWorkstation && (bool) preg_match('/\b(cctv|kamera|ipcam)\b/i', $text) => Device::TYPE_CCTV,
+                (bool) preg_match('/\b(router|mikrotik|gateway)\b/i', $text) => Device::TYPE_ROUTER,
+                (bool) preg_match('/\b(hp|iphone|android|ipad|tab|phone|mobile)\b/i', $text) => Device::TYPE_PHONE,
+                default => null,
+            };
+
+            if ($matched !== null) {
+                return $matched;
+            }
+        }
+
+        if ($group !== '' && str_contains($group, 'wifi')) {
+            return Device::TYPE_ACCESS_POINT;
+        }
+
+        return null;
+    }
+
+    /**
+     * Strict OS/IoT domain heuristics (excludes shared Google anycast domains like android.clients.google.com).
+     *
+     * @param  array<int, string>  $domains
+     */
+    private function classifyFromDomains(array $domains, int $concurrentConnections): ?string
+    {
+        if ($domains === []) {
+            return null;
+        }
+
+        $joined = implode(' ', $domains);
+
+        $hasCctv = (bool) preg_match('/(ezvizlife\.com|hik-connect\.com|dahuasecurity\.com|imoulife\.com|tuyaus\.com|tuyaeu\.com)/i', $joined);
+        if ($hasCctv) {
+            return Device::TYPE_CCTV;
+        }
+
+        $hasWindows = (bool) preg_match('/(windowsupdate\.com|msftconnecttest\.com|msftncsi\.com|update\.microsoft\.com|wdcp\.microsoft\.com|smartscreen\.microsoft\.com|windows\.com|winatp)/i', $joined);
+        $hasMobile = (bool) preg_match('/(miui\.com|xiaomi\.(com|net)|heytap(dl|mobile)?\.com|oppo(mobile)?\.com|vivo(\.com\.cn|global\.com)|samsung(cloud|apps|osp)\.com|hicloud\.com|iphone-ld\.apple\.com|iosapps\.itunes\.apple\.com|gspe1-ssl\.ls\.apple\.com|mesu\.apple\.com|push\.apple\.com)/i', $joined);
+
+        if (($hasWindows && $hasMobile) || ($concurrentConnections >= 150 && ($hasWindows || $hasMobile))) {
+            return Device::TYPE_ACCESS_POINT;
+        }
+        if ($hasWindows) {
+            return Device::TYPE_COMPUTER;
+        }
+        if ($hasMobile) {
+            return Device::TYPE_PHONE;
+        }
+
+        return null;
     }
 
     private function pollIspTargets(Router $router, Carbon $now): void

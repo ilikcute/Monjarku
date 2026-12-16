@@ -43,6 +43,9 @@ class RouterOsV6Client implements MikroTikClient
     /** @var array<int, array<string, string>> */
     private array $lastQueueGroups = [];
 
+    /** @var array<int, array<string, string>> */
+    private array $lastAllowedComments = [];
+
     /** @var array<int, resource> */
     private array $readSockets = [];
 
@@ -330,10 +333,10 @@ class RouterOsV6Client implements MikroTikClient
         return $result;
     }
 
-    public function fetchActiveConnections(Router $router, int $limit = 2000): array
+    public function fetchActiveConnections(Router $router, int $limit = 4000): array
     {
         $rows = $this->run($router, 'read', '/ip/firewall/connection/print', [
-            '=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes',
+            '=.proplist=src-address,dst-address,reply-src-address,protocol,orig-bytes,repl-bytes',
         ]);
 
         return $this->parseActiveConnectionRows($rows, $limit);
@@ -344,9 +347,9 @@ class RouterOsV6Client implements MikroTikClient
      * and DNS bypass probes are never dropped behind idle/LAN connections.
      *
      * @param  array<int, array<string, string>>  $rows
-     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int}>
+     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip: ?string, protocol: string, rx_bytes: int, tx_bytes: int}>
      */
-    public function parseActiveConnectionRows(array $rows, int $limit = 2000): array
+    public function parseActiveConnectionRows(array $rows, int $limit = 4000): array
     {
         $max = max(1, $limit);
         $defaultDoh = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112'];
@@ -362,6 +365,7 @@ class RouterOsV6Client implements MikroTikClient
         foreach ($rows as $row) {
             [$srcIp] = $this->splitAddressPort((string) ($row['src-address'] ?? ''));
             [$dstIp, $dstPort] = $this->splitAddressPort((string) ($row['dst-address'] ?? ''));
+            [$replySrcIp] = $this->splitAddressPort((string) ($row['reply-src-address'] ?? ''));
 
             if (! $srcIp || ! $dstIp) {
                 continue;
@@ -371,6 +375,7 @@ class RouterOsV6Client implements MikroTikClient
                 'src_ip' => $srcIp,
                 'dst_ip' => $dstIp,
                 'dst_port' => $dstPort,
+                'reply_src_ip' => $replySrcIp ?: null,
                 'protocol' => strtolower((string) ($row['protocol'] ?? 'tcp')),
                 'tx_bytes' => max(0, (int) ($row['orig-bytes'] ?? 0)),
                 'rx_bytes' => max(0, (int) ($row['repl-bytes'] ?? 0)),
@@ -790,9 +795,10 @@ class RouterOsV6Client implements MikroTikClient
         }
 
         $rows = $this->run($router, 'read', '/ip/firewall/address-list/print', [
-            '=.proplist=list,address,disabled',
+            '=.proplist=list,address,comment,disabled',
         ]);
 
+        $allowedComments = [];
         foreach ($rows as $row) {
             $list = (string) ($row['list'] ?? '');
             if (! isset($wanted[$list]) || strtolower((string) ($row['disabled'] ?? 'false')) === 'true') {
@@ -803,10 +809,79 @@ class RouterOsV6Client implements MikroTikClient
             $ip = str_ends_with($raw, '/32') ? substr($raw, 0, -3) : $raw;
             if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
                 $result[$list][$ip] = true;
+                if ($list === self::ALLOWED_INTERNET_LIST_NAME) {
+                    $comment = trim((string) ($row['comment'] ?? ''));
+                    if ($comment !== '' && ! isset($allowedComments[$ip])) {
+                        $allowedComments[$ip] = mb_substr($comment, 0, 120);
+                    }
+                }
             }
         }
 
+        if (isset($wanted[self::ALLOWED_INTERNET_LIST_NAME])) {
+            $this->lastAllowedComments[(int) ($router->id ?? 0)] = $allowedComments;
+        }
+
         return array_map(fn (array $ips) => array_keys($ips), $result);
+    }
+
+    /**
+     * Return IP -> comment map captured from ALLOWED-INTERNET during the most recent fetchAddressListIps() call.
+     *
+     * @return array<string, string>|null
+     */
+    public function lastAllowedComments(Router $router): ?array
+    {
+        return $this->lastAllowedComments[(int) ($router->id ?? 0)] ?? null;
+    }
+
+    /**
+     * Read L2 MNDP/CDP/LLDP neighbors so Managed Switches, Routers, and MikroTik APs can be identified accurately.
+     *
+     * @return array<int, array{ip: string, mac: ?string, identity: ?string, platform: ?string, board: ?string, system_description: ?string}>
+     */
+    public function fetchNeighbors(Router $router): array
+    {
+        $rows = $this->run($router, 'read', '/ip/neighbor/print', [
+            '=.proplist=address,mac-address,identity,platform,board,system-description',
+        ]);
+
+        return $this->parseNeighborRows($rows);
+    }
+
+    /**
+     * @param  array<int, array<string, string>>  $rows
+     * @return array<int, array{ip: string, mac: ?string, identity: ?string, platform: ?string, board: ?string, system_description: ?string}>
+     */
+    public function parseNeighborRows(array $rows): array
+    {
+        $seen = [];
+        $result = [];
+
+        foreach ($rows as $row) {
+            $ip = trim((string) ($row['address'] ?? ''));
+            if ($ip === '' || ! filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || isset($seen[$ip])) {
+                continue;
+            }
+            $seen[$ip] = true;
+
+            $mac = trim((string) ($row['mac-address'] ?? ''));
+            $identity = trim((string) ($row['identity'] ?? ''));
+            $platform = trim((string) ($row['platform'] ?? ''));
+            $board = trim((string) ($row['board'] ?? ''));
+            $sysDesc = trim((string) ($row['system-description'] ?? ''));
+
+            $result[] = [
+                'ip' => $ip,
+                'mac' => $mac !== '' ? strtoupper($mac) : null,
+                'identity' => $identity !== '' ? mb_substr($identity, 0, 120) : null,
+                'platform' => $platform !== '' ? mb_substr($platform, 0, 60) : null,
+                'board' => $board !== '' ? mb_substr($board, 0, 80) : null,
+                'system_description' => $sysDesc !== '' ? mb_substr(preg_replace('/\s+/', ' ', $sysDesc) ?? $sysDesc, 0, 180) : null,
+            ];
+        }
+
+        return $result;
     }
 
     /**
