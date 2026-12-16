@@ -134,6 +134,13 @@ class DashboardController extends Controller
             ->get()
             ->keyBy('router_id');
 
+        $dnsBypassByRouter = DnsBypassEvent::query()
+            ->selectRaw('router_id, COUNT(*) as cnt')
+            ->whereIn('router_id', $routerIds)
+            ->where('last_detected_at', '>=', now()->subDay())
+            ->groupBy('router_id')
+            ->pluck('cnt', 'router_id');
+
         // Batch-load latest WAN traffic & ISP ping rows across all routers to eliminate per-interface/target N+1 queries.
         $allWanIfaces = $routers->flatMap(fn (Router $r) => $r->wanInterfaces())->unique()->values()->all();
         $latestMetricIds = $allWanIfaces !== []
@@ -289,9 +296,11 @@ class DashboardController extends Controller
                 'wan_utilization_percent' => $rUtil,
                 'isp_status' => $rIspUp ? 'up' : 'down',
                 'isp_latency_ms' => $rLatency !== null ? round((float) $rLatency, 1) : null,
+                'isp_targets_count' => count($ispTargets),
                 'devices_online' => (int) ($counts->online ?? 0),
                 'devices_total' => (int) ($counts->total ?? 0),
                 'devices_blocked' => (int) ($counts->blocked ?? 0),
+                'dns_bypass_24h' => (int) ($dnsBypassByRouter[$router->id] ?? 0),
                 'last_polled_at' => $router->last_polled_at?->timezone($tz)->format('H:i:s, d M Y'),
                 'last_error' => $router->last_error,
                 'interfaces' => $routerIfaceOptions,
@@ -405,10 +414,7 @@ class DashboardController extends Controller
             ])
             ->all();
 
-        $dnsBypassCount = DnsBypassEvent::query()
-            ->whereIn('router_id', $routerIds)
-            ->where('last_detected_at', '>=', now()->subDay())
-            ->count();
+        $dnsBypassCount = (int) $dnsBypassByRouter->sum();
 
         $totalMemUsed = (int) $routers->sum('memory_used_mb');
         $totalMemCap = (int) $routers->sum('memory_total_mb');

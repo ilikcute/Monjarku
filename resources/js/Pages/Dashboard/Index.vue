@@ -46,6 +46,7 @@ const activeRange = ref(props.selectedRange);
 const activeInterface = ref(props.selectedInterface || props.initialData?.active_interface);
 const routerInterfaces = ref({});
 const multiChartLayout = ref('grid');
+const kpiScope = ref('combined'); // 'combined' | 'all' | router.id
 const refreshing = ref(false);
 const syncError = ref(null);
 const modalMode = ref(null);
@@ -78,8 +79,84 @@ watch(
         activeInterface.value = next?.active_interface || null;
         routerInterfaces.value = {};
         syncRouterInterfaces(next);
+        if (!next?.is_multi_mode || (next?.routers_overview?.length || 0) <= 1) {
+            kpiScope.value = 'combined';
+        }
     }
 );
+
+const hasMultiKpi = computed(() => Boolean(data.value?.is_multi_mode && (data.value?.routers_overview?.length || 0) > 1));
+
+const kpiSections = computed(() => {
+    const d = data.value;
+    if (!d) return [];
+
+    const combinedSection = {
+        key: 'combined',
+        label: hasMultiKpi.value ? `Gabungan (${d.routers_overview.length} Router)` : d.router.name,
+        subtitle: d.router.host,
+        isCombined: true,
+        wanLabel: d.router.wan_interface,
+        wanCapacity: d.router.wan_capacity_mbps,
+        rxFormatted: d.wan.rx_formatted,
+        txFormatted: d.wan.tx_formatted,
+        utilization: d.wan.utilization_percent,
+        cpuLoad: d.router.cpu_load,
+        memoryPercent: d.router.memory_percent,
+        uptime: d.router.uptime,
+        memoryUsedMb: d.router.memory_used_mb,
+        memoryTotalMb: d.router.memory_total_mb,
+        version: d.router.routeros_version,
+        ispStatus: d.isp.status,
+        ispLatency: d.isp.latency_ms,
+        ispTargetsCount: d.isp.targets.length,
+        devicesOnline: d.devices.online,
+        devicesTotal: d.devices.total,
+        devicesBlocked: d.devices.blocked,
+        dnsBypass24h: d.devices.dns_bypass_24h,
+    };
+
+    if (!hasMultiKpi.value) {
+        return [combinedSection];
+    }
+
+    const perRouterSections = d.routers_overview.map((r) => ({
+        key: String(r.id),
+        routerId: r.id,
+        label: r.name,
+        subtitle: `${r.host} • ${r.status === 'online' ? r.health_status.toUpperCase() : 'OFFLINE'}`,
+        isCombined: false,
+        wanLabel: r.wan_interface,
+        wanCapacity: r.wan_capacity_mbps,
+        rxFormatted: r.wan_rx_formatted,
+        txFormatted: r.wan_tx_formatted,
+        utilization: r.wan_utilization_percent,
+        cpuLoad: r.cpu_load,
+        memoryPercent: r.memory_percent,
+        uptime: r.uptime,
+        memoryUsedMb: r.memory_used_mb,
+        memoryTotalMb: r.memory_total_mb,
+        version: r.routeros_version,
+        ispStatus: r.isp_status,
+        ispLatency: r.isp_latency_ms,
+        ispTargetsCount: r.isp_targets_count ?? 0,
+        devicesOnline: r.devices_online,
+        devicesTotal: r.devices_total,
+        devicesBlocked: r.devices_blocked,
+        dnsBypass24h: r.dns_bypass_24h ?? 0,
+    }));
+
+    if (kpiScope.value === 'all') {
+        return [combinedSection, ...perRouterSections];
+    }
+
+    if (kpiScope.value === 'combined') {
+        return [combinedSection];
+    }
+
+    const matched = perRouterSections.find((s) => s.key === String(kpiScope.value));
+    return matched ? [matched] : [combinedSection];
+});
 
 function focusRouter(selection) {
     inertiaRouter.post('/routers/switch', { selection: String(selection) }, { preserveScroll: true });
@@ -506,130 +583,283 @@ const statusClasses = computed(() => {
                 </div>
             </div>
 
-            <!-- KPI Cards -->
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                <!-- Traffic WAN -->
-                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-                        <span class="flex items-center gap-1">
-                            Traffic WAN ({{ data.router.wan_interface }})
-                            <InfoTooltip text="Kecepatan lalu lintas internet masuk (Download) dan keluar (Upload) pada port ISP utama." />
-                        </span>
-                        <span
+            <!-- KPI Cards (Gabungan + Per Masing-Masing Router) -->
+            <div class="space-y-4">
+                <div v-if="hasMultiKpi" class="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+                    <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                        Ringkasan Metrik ({{ data.routers_overview.length }} Router &amp; Gabungan)
+                    </h2>
+                    <div
+                        class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-slate-900"
+                        role="tablist"
+                        aria-label="Filter tampilan KPI per router atau gabungan"
+                    >
+                        <button
+                            type="button"
+                            role="tab"
+                            :aria-selected="kpiScope === 'combined'"
                             :class="[
-                                'rounded-full px-2 py-0.5 text-[11px] font-semibold',
-                                data.wan.utilization_percent >= 85
-                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
-                                    : data.wan.utilization_percent >= 65
-                                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300'
-                                      : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
+                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                kpiScope === 'combined'
+                                    ? 'bg-blue-600 text-white'
+                                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
                             ]"
+                            @click="kpiScope = 'combined'"
                         >
-                            {{ data.wan.utilization_percent }}%
-                        </span>
-                    </div>
-                    <div class="mt-3 flex items-baseline gap-4">
-                        <div class="flex items-center gap-1 text-xl font-bold text-blue-600 dark:text-blue-400">
-                            <ArrowDown class="h-4 w-4" />
-                            <span>{{ data.wan.rx_formatted }}</span>
-                        </div>
-                        <div class="flex items-center gap-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                            <ArrowUp class="h-3.5 w-3.5" />
-                            <span>{{ data.wan.tx_formatted }}</span>
-                        </div>
-                    </div>
-                    <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                        <div
+                            Gabungan ({{ data.routers_overview.length }})
+                        </button>
+                        <button
+                            v-for="r in data.routers_overview"
+                            :key="`kpi-tab-${r.id}`"
+                            type="button"
+                            role="tab"
+                            :aria-selected="kpiScope === String(r.id)"
                             :class="[
-                                'h-full rounded-full transition-all',
-                                data.wan.utilization_percent >= 85 ? 'bg-rose-500' : data.wan.utilization_percent >= 65 ? 'bg-amber-500' : 'bg-blue-600',
+                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                kpiScope === String(r.id)
+                                    ? 'bg-blue-600 text-white'
+                                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
                             ]"
-                            :style="{ width: `${Math.min(100, data.wan.utilization_percent)}%` }"
-                        />
-                    </div>
-                    <p class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">Kapasitas paket: {{ data.router.wan_capacity_mbps }} Mbps</p>
-                </div>
-
-                <!-- CPU & RAM Router -->
-                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-                        <span class="flex items-center gap-1">
-                            Kesehatan Router
-                            <InfoTooltip text="Beban prosesor (CPU) dan memori MikroTik. Jika CPU > 80%, koneksi bisa melambat meski bandwidth belum penuh." />
-                        </span>
-                        <Cpu class="h-4 w-4 text-slate-400" />
-                    </div>
-                    <div class="mt-3 flex items-baseline gap-4">
-                        <div>
-                            <span class="text-xl font-bold">{{ data.router.cpu_load }}%</span>
-                            <span class="ml-1 text-xs text-slate-500">CPU</span>
-                        </div>
-                        <div>
-                            <span class="text-lg font-semibold text-slate-700 dark:text-slate-300">{{ data.router.memory_percent }}%</span>
-                            <span class="ml-1 text-xs text-slate-500">RAM</span>
-                        </div>
-                    </div>
-                    <p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                        Uptime: <strong class="text-slate-700 dark:text-slate-200">{{ data.router.uptime }}</strong>
-                    </p>
-                    <p class="text-[11px] text-slate-400">
-                        {{ data.router.memory_used_mb }} / {{ data.router.memory_total_mb }} MB • {{ data.router.routeros_version }}
-                    </p>
-                </div>
-
-                <!-- Status Link ISP -->
-                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-                        <span class="flex items-center gap-1">
-                            Status Link ISP
-                            <InfoTooltip text="Hasil uji ping berkala dari MikroTik ke server internet. Dianggap putus bila gagal beberapa kali berturut-turut." />
-                        </span>
-                        <Activity class="h-4 w-4 text-slate-400" />
-                    </div>
-                    <div class="mt-3 flex items-center gap-2.5">
-                        <span
-                            :class="[
-                                'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold uppercase',
-                                data.isp.status === 'up'
-                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
-                                    : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
-                            ]"
+                            @click="kpiScope = String(r.id)"
                         >
-                            <span :class="['h-2 w-2 rounded-full', data.isp.status === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
-                            {{ data.isp.status === 'up' ? 'Terhubung (UP)' : 'Putus (DOWN)' }}
-                        </span>
-                        <span v-if="data.isp.latency_ms !== null" class="text-sm font-semibold">
-                            {{ data.isp.latency_ms }} ms
-                        </span>
-                    </div>
-                    <div class="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                        <span>{{ data.isp.targets.length }} target dipantau</span>
-                        <Link href="/isp" class="font-medium text-blue-600 hover:underline dark:text-blue-400">Riwayat →</Link>
+                            {{ r.name }}
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            :aria-selected="kpiScope === 'all'"
+                            :class="[
+                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                                kpiScope === 'all'
+                                    ? 'bg-blue-600 text-white'
+                                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+                            ]"
+                            @click="kpiScope = 'all'"
+                        >
+                            Tampil Semua
+                        </button>
                     </div>
                 </div>
 
-                <!-- Perangkat Aktif -->
-                <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                    <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-                        <span>Perangkat Terhubung</span>
-                        <Laptop class="h-4 w-4 text-slate-400" />
+                <div v-for="sec in kpiSections" :key="`kpi-sec-${sec.key}`" class="space-y-2.5">
+                    <div v-if="kpiScope === 'all'" class="flex items-center justify-between text-xs">
+                        <span class="font-bold text-slate-800 dark:text-slate-100">{{ sec.label }}</span>
+                        <span class="font-mono text-[11px] text-slate-500 dark:text-slate-400">{{ sec.subtitle }}</span>
                     </div>
-                    <div class="mt-3 flex items-baseline gap-2">
-                        <span class="text-2xl font-bold">{{ data.devices.online }}</span>
-                        <span class="text-xs text-slate-500">aktif dari {{ data.devices.total }} tercatat</span>
-                    </div>
-                    <div class="mt-3 flex flex-wrap gap-2 text-[11px]">
-                        <span class="rounded bg-rose-50 px-2 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
-                            {{ data.devices.blocked }} diblokir
-                        </span>
-                        <Link
-                            v-if="data.devices.dns_bypass_24h > 0"
-                            href="/bandwidth?tab=bypass"
-                            class="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-medium text-amber-800 hover:underline dark:bg-amber-950/60 dark:text-amber-300"
-                        >
-                            <ShieldAlert class="h-3 w-3" />
-                            {{ data.devices.dns_bypass_24h }} bypass DNS
-                        </Link>
+
+                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                        <!-- Traffic WAN -->
+                        <div class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                            <div>
+                                <div class="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+                                    <span class="flex min-w-0 items-center gap-1">
+                                        <span class="truncate">Traffic WAN ({{ sec.wanLabel }})</span>
+                                        <InfoTooltip text="Kecepatan lalu lintas internet masuk (Download) dan keluar (Upload) pada port ISP utama." />
+                                    </span>
+                                    <span
+                                        :class="[
+                                            'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                                            sec.utilization >= 85
+                                                ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                                : sec.utilization >= 65
+                                                  ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300'
+                                                  : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300',
+                                        ]"
+                                    >
+                                        {{ sec.utilization }}%
+                                    </span>
+                                </div>
+                                <div class="mt-3 flex items-baseline gap-4">
+                                    <div class="flex items-center gap-1 text-xl font-bold text-blue-600 dark:text-blue-400">
+                                        <ArrowDown class="h-4 w-4" />
+                                        <span>{{ sec.rxFormatted }}</span>
+                                    </div>
+                                    <div class="flex items-center gap-1 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                                        <ArrowUp class="h-3.5 w-3.5" />
+                                        <span>{{ sec.txFormatted }}</span>
+                                    </div>
+                                </div>
+                                <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                                    <div
+                                        :class="[
+                                            'h-full rounded-full transition-all',
+                                            sec.utilization >= 85 ? 'bg-rose-500' : sec.utilization >= 65 ? 'bg-amber-500' : 'bg-blue-600',
+                                        ]"
+                                        :style="{ width: `${Math.min(100, sec.utilization)}%` }"
+                                    />
+                                </div>
+                                <p class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">Kapasitas paket: {{ sec.wanCapacity }} Mbps</p>
+                            </div>
+
+                            <div
+                                v-if="sec.isCombined && hasMultiKpi && kpiScope === 'combined'"
+                                class="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800"
+                            >
+                                <button
+                                    v-for="r in data.routers_overview"
+                                    :key="`wan-row-${r.id}`"
+                                    type="button"
+                                    class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                                    @click="kpiScope = String(r.id)"
+                                >
+                                    <span class="truncate font-medium text-slate-600 dark:text-slate-300">{{ r.name }}</span>
+                                    <span class="shrink-0 font-mono">
+                                        <span class="text-blue-600 dark:text-blue-400">↓{{ r.wan_rx_formatted }}</span>
+                                        <span class="mx-1 text-slate-400">/</span>
+                                        <span class="text-emerald-600 dark:text-emerald-400">↑{{ r.wan_tx_formatted }}</span>
+                                        <span class="ml-1 text-slate-400">({{ r.wan_utilization_percent }}%)</span>
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- CPU & RAM Router -->
+                        <div class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                            <div>
+                                <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                                    <span class="flex items-center gap-1">
+                                        Kesehatan Router
+                                        <InfoTooltip text="Beban prosesor (CPU) dan memori MikroTik. Jika CPU > 80%, koneksi bisa melambat meski bandwidth belum penuh." />
+                                    </span>
+                                    <Cpu class="h-4 w-4 text-slate-400" />
+                                </div>
+                                <div class="mt-3 flex items-baseline gap-4">
+                                    <div>
+                                        <span class="text-xl font-bold">{{ sec.cpuLoad }}%</span>
+                                        <span class="ml-1 text-xs text-slate-500">CPU</span>
+                                    </div>
+                                    <div>
+                                        <span class="text-lg font-semibold text-slate-700 dark:text-slate-300">{{ sec.memoryPercent }}%</span>
+                                        <span class="ml-1 text-xs text-slate-500">RAM</span>
+                                    </div>
+                                </div>
+                                <p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                                    Uptime: <strong class="text-slate-700 dark:text-slate-200">{{ sec.uptime }}</strong>
+                                </p>
+                                <p class="text-[11px] text-slate-400">
+                                    {{ sec.memoryUsedMb }} / {{ sec.memoryTotalMb }} MB • {{ sec.version }}
+                                </p>
+                            </div>
+
+                            <div
+                                v-if="sec.isCombined && hasMultiKpi && kpiScope === 'combined'"
+                                class="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800"
+                            >
+                                <button
+                                    v-for="r in data.routers_overview"
+                                    :key="`health-row-${r.id}`"
+                                    type="button"
+                                    class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                                    @click="kpiScope = String(r.id)"
+                                >
+                                    <span class="truncate font-medium text-slate-600 dark:text-slate-300">{{ r.name }}</span>
+                                    <span class="shrink-0 font-mono text-slate-500 dark:text-slate-400">
+                                        CPU <strong class="text-slate-800 dark:text-slate-200">{{ r.cpu_load }}%</strong> • RAM {{ r.memory_percent }}%
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Status Link ISP -->
+                        <div class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                            <div>
+                                <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                                    <span class="flex items-center gap-1">
+                                        Status Link ISP
+                                        <InfoTooltip text="Hasil uji ping berkala dari MikroTik ke server internet. Dianggap putus bila gagal beberapa kali berturut-turut." />
+                                    </span>
+                                    <Activity class="h-4 w-4 text-slate-400" />
+                                </div>
+                                <div class="mt-3 flex items-center gap-2.5">
+                                    <span
+                                        :class="[
+                                            'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold uppercase',
+                                            sec.ispStatus === 'up'
+                                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                                        ]"
+                                    >
+                                        <span :class="['h-2 w-2 rounded-full', sec.ispStatus === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
+                                        {{ sec.ispStatus === 'up' ? 'Terhubung (UP)' : 'Putus (DOWN)' }}
+                                    </span>
+                                    <span v-if="sec.ispLatency !== null" class="text-sm font-semibold">
+                                        {{ sec.ispLatency }} ms
+                                    </span>
+                                </div>
+                                <div class="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                                    <span>{{ sec.ispTargetsCount }} target dipantau</span>
+                                    <Link href="/isp" class="font-medium text-blue-600 hover:underline dark:text-blue-400">Riwayat →</Link>
+                                </div>
+                            </div>
+
+                            <div
+                                v-if="sec.isCombined && hasMultiKpi && kpiScope === 'combined'"
+                                class="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800"
+                            >
+                                <button
+                                    v-for="r in data.routers_overview"
+                                    :key="`isp-row-${r.id}`"
+                                    type="button"
+                                    class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                                    @click="kpiScope = String(r.id)"
+                                >
+                                    <span class="truncate font-medium text-slate-600 dark:text-slate-300">{{ r.name }}</span>
+                                    <span class="inline-flex shrink-0 items-center gap-1.5 font-mono">
+                                        <span :class="['h-1.5 w-1.5 rounded-full', r.isp_status === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
+                                        <span :class="r.isp_status === 'up' ? 'font-semibold text-emerald-600 dark:text-emerald-400' : 'font-semibold text-rose-600'">
+                                            {{ r.isp_status.toUpperCase() }}
+                                        </span>
+                                        <span class="text-slate-400">{{ r.isp_latency_ms !== null ? `${r.isp_latency_ms} ms` : '-' }}</span>
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Perangkat Aktif -->
+                        <div class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                            <div>
+                                <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+                                    <span>Perangkat Terhubung</span>
+                                    <Laptop class="h-4 w-4 text-slate-400" />
+                                </div>
+                                <div class="mt-3 flex items-baseline gap-2">
+                                    <span class="text-2xl font-bold">{{ sec.devicesOnline }}</span>
+                                    <span class="text-xs text-slate-500">aktif dari {{ sec.devicesTotal }} tercatat</span>
+                                </div>
+                                <div class="mt-3 flex flex-wrap gap-2 text-[11px]">
+                                    <span class="rounded bg-rose-50 px-2 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+                                        {{ sec.devicesBlocked }} diblokir
+                                    </span>
+                                    <Link
+                                        v-if="sec.dnsBypass24h > 0"
+                                        href="/bandwidth?tab=bypass"
+                                        class="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-medium text-amber-800 hover:underline dark:bg-amber-950/60 dark:text-amber-300"
+                                    >
+                                        <ShieldAlert class="h-3 w-3" />
+                                        {{ sec.dnsBypass24h }} bypass DNS
+                                    </Link>
+                                </div>
+                            </div>
+
+                            <div
+                                v-if="sec.isCombined && hasMultiKpi && kpiScope === 'combined'"
+                                class="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800"
+                            >
+                                <button
+                                    v-for="r in data.routers_overview"
+                                    :key="`dev-row-${r.id}`"
+                                    type="button"
+                                    class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                                    @click="kpiScope = String(r.id)"
+                                >
+                                    <span class="truncate font-medium text-slate-600 dark:text-slate-300">{{ r.name }}</span>
+                                    <span class="shrink-0 font-mono text-slate-500 dark:text-slate-400">
+                                        <strong class="text-slate-800 dark:text-slate-200">{{ r.devices_online }}</strong>/{{ r.devices_total }}
+                                        <span v-if="r.devices_blocked > 0" class="ml-1 text-rose-500">• {{ r.devices_blocked }} blk</span>
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>

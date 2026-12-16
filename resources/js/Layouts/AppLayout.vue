@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
 import { useUiStore } from '@/stores/ui';
 import {
@@ -13,6 +13,8 @@ import {
     LogOut,
     Menu,
     Moon,
+    PanelLeftClose,
+    PanelLeftOpen,
     Router as RouterIcon,
     ScrollText,
     Shield,
@@ -79,6 +81,11 @@ function isActive(href) {
     return currentPath.value === href || currentPath.value.startsWith(`${href}/`);
 }
 
+const stopNavigateListener = router.on('navigate', () => {
+    ui.sidebarOpen = false;
+});
+onBeforeUnmount(stopNavigateListener);
+
 function logout() {
     router.post('/logout');
 }
@@ -96,16 +103,22 @@ function logout() {
         <!-- Sidebar -->
         <aside
             :class="[
-                'fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-slate-200 bg-white transition-transform duration-200 dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0',
+                'fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-slate-200 bg-white transition-all duration-200 dark:border-slate-800 dark:bg-slate-900 lg:translate-x-0',
                 ui.sidebarOpen ? 'translate-x-0' : '-translate-x-full',
+                ui.sidebarCollapsed ? 'lg:w-16' : 'lg:w-64',
             ]"
         >
-            <div class="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-                <Link href="/" class="flex items-center gap-2.5">
-                    <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs">
+            <div
+                :class="[
+                    'flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800',
+                    ui.sidebarCollapsed && 'lg:justify-center lg:px-2',
+                ]"
+            >
+                <Link href="/" class="flex items-center gap-2.5" :title="ui.sidebarCollapsed ? 'NetWatch' : undefined">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs">
                         <Shield class="h-5 w-5" />
                     </div>
-                    <div>
+                    <div :class="ui.sidebarCollapsed && 'lg:hidden'">
                         <div class="text-base font-bold tracking-tight">NetWatch</div>
                         <div class="text-[11px] text-slate-500 dark:text-slate-400">Kontrol Jaringan MikroTik</div>
                     </div>
@@ -120,9 +133,18 @@ function logout() {
                 </button>
             </div>
 
-            <nav class="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-                <div v-for="group in navGroups" :key="group.label">
-                    <div class="mb-1.5 px-3 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500">
+            <nav :class="['flex-1 space-y-5 overflow-y-auto px-3 py-4', ui.sidebarCollapsed && 'lg:space-y-3 lg:px-2']">
+                <div
+                    v-for="(group, gIdx) in navGroups"
+                    :key="group.label"
+                    :class="ui.sidebarCollapsed && gIdx > 0 && 'lg:border-t lg:border-slate-200 lg:pt-3 dark:lg:border-slate-800'"
+                >
+                    <div
+                        :class="[
+                            'mb-1.5 px-3 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500',
+                            ui.sidebarCollapsed && 'lg:hidden',
+                        ]"
+                    >
                         {{ group.label }}
                     </div>
                     <div class="space-y-0.5">
@@ -130,33 +152,47 @@ function logout() {
                             v-for="item in group.items"
                             :key="item.href"
                             :href="item.href"
+                            :title="ui.sidebarCollapsed ? item.name : undefined"
+                            :aria-label="item.name"
                             :class="[
-                                'flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                                'relative flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                                ui.sidebarCollapsed && 'lg:justify-center lg:px-2',
                                 isActive(item.href)
                                     ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
                                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white',
                             ]"
-                            @click="ui.sidebarOpen = false"
                         >
                             <span class="flex items-center gap-2.5">
                                 <component :is="item.icon" class="h-4 w-4 shrink-0" />
-                                <span>{{ item.name }}</span>
+                                <span :class="ui.sidebarCollapsed && 'lg:hidden'">{{ item.name }}</span>
                             </span>
                             <span
                                 v-if="item.badge > 0"
-                                class="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300"
+                                :class="[
+                                    'rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                                    ui.sidebarCollapsed && 'lg:hidden',
+                                ]"
                             >
                                 {{ item.badge }}
                             </span>
+                            <span
+                                v-if="item.badge > 0 && ui.sidebarCollapsed"
+                                class="hidden h-2 w-2 rounded-full bg-rose-500 lg:absolute lg:top-1.5 lg:right-1.5 lg:block"
+                            />
                         </Link>
                     </div>
                 </div>
             </nav>
 
             <!-- User Footer -->
-            <div class="border-t border-slate-200 p-3 dark:border-slate-800">
-                <div class="flex items-center justify-between gap-2 rounded-lg bg-slate-50 p-2.5 dark:bg-slate-800/60">
-                    <div class="min-w-0">
+            <div :class="['border-t border-slate-200 p-3 dark:border-slate-800', ui.sidebarCollapsed && 'lg:p-2']">
+                <div
+                    :class="[
+                        'flex items-center justify-between gap-2 rounded-lg bg-slate-50 p-2.5 dark:bg-slate-800/60',
+                        ui.sidebarCollapsed && 'lg:justify-center lg:p-1.5',
+                    ]"
+                >
+                    <div :class="['min-w-0', ui.sidebarCollapsed && 'lg:hidden']">
                         <div class="truncate text-sm font-semibold">{{ user?.name }}</div>
                         <div class="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
                             <span
@@ -174,7 +210,7 @@ function logout() {
                     <button
                         type="button"
                         class="rounded-lg p-2 text-slate-500 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                        title="Keluar"
+                        :title="ui.sidebarCollapsed ? `Keluar (${user?.name || ''})` : 'Keluar'"
                         aria-label="Keluar"
                         @click="logout"
                     >
@@ -185,10 +221,10 @@ function logout() {
         </aside>
 
         <!-- Main Column -->
-        <div class="flex min-h-screen flex-col lg:pl-64">
+        <div :class="['flex min-h-screen flex-col transition-all duration-200', ui.sidebarCollapsed ? 'lg:pl-16' : 'lg:pl-64']">
             <!-- Topbar -->
             <header class="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/90 px-4 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/90 sm:px-6">
-                <div class="flex items-center gap-3">
+                <div class="flex items-center gap-2.5">
                     <button
                         type="button"
                         class="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 lg:hidden"
@@ -196,6 +232,17 @@ function logout() {
                         @click="ui.sidebarOpen = true"
                     >
                         <Menu class="h-5 w-5" />
+                    </button>
+                    <button
+                        type="button"
+                        class="hidden rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 lg:inline-flex"
+                        :title="ui.sidebarCollapsed ? 'Perluas sidebar' : 'Perkecil sidebar'"
+                        :aria-label="ui.sidebarCollapsed ? 'Perluas sidebar' : 'Perkecil sidebar'"
+                        :aria-expanded="!ui.sidebarCollapsed"
+                        @click="ui.toggleSidebarCollapsed()"
+                    >
+                        <PanelLeftOpen v-if="ui.sidebarCollapsed" class="h-4 w-4" />
+                        <PanelLeftClose v-else class="h-4 w-4" />
                     </button>
                     <slot name="header">
                         <h1 class="text-lg font-semibold">NetWatch</h1>

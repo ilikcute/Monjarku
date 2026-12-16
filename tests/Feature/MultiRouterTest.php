@@ -63,6 +63,7 @@ it('manages multiple MikroTik routers and switches between simultaneous all-rout
     $allMetrics = actingAs($admin)->getJson('/api/dashboard/metrics?range=live')->assertOk()->json('data');
     expect($allMetrics['is_multi_mode'])->toBeTrue();
     expect($allMetrics['routers_overview'])->toHaveCount(2);
+    expect($allMetrics['routers_overview'][0])->toHaveKeys(['isp_targets_count', 'dns_bypass_24h']);
     expect($allMetrics['devices']['online'])->toBe(2);
     expect($allMetrics['wan']['rx_bps'])->toBe(60_000_000); // 20 Mbps + 40 Mbps combined
 
