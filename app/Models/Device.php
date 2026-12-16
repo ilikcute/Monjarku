@@ -21,6 +21,7 @@ class Device extends Model
     protected $attributes = [
         'is_online' => false,
         'is_protected' => false,
+        'is_internet_allowed' => false,
         'is_blocked' => false,
         'access_profile' => self::PROFILE_NORMAL,
         'access_profile_schedule' => self::SCHEDULE_ALWAYS,
@@ -40,6 +41,7 @@ class Device extends Model
         'custom_label',
         'is_online',
         'is_protected',
+        'is_internet_allowed',
         'is_blocked',
         'blocked_until',
         'block_reason',
@@ -64,6 +66,7 @@ class Device extends Model
         return [
             'is_online' => 'boolean',
             'is_protected' => 'boolean',
+            'is_internet_allowed' => 'boolean',
             'is_blocked' => 'boolean',
             'blocked_until' => 'datetime',
             'access_profile_enforced' => 'boolean',
@@ -138,5 +141,38 @@ class Device extends Model
             self::PROFILE_ONLY_CHAT_GOOGLE => 'Hanya WA/TG/Google',
             default => 'Normal',
         };
+    }
+
+    /**
+     * Config tags registered for this device on its MikroTik router (used for cross-router duplicate audit).
+     *
+     * @return array<int, string>
+     */
+    public function routerRegistrationTags(): array
+    {
+        $tags = [];
+        if ($this->is_internet_allowed) {
+            $tags[] = 'ALLOWED-INTERNET';
+        }
+        if ($this->access_profile === self::PROFILE_ONLY_CHAT_GOOGLE) {
+            $tags[] = 'Pola B';
+        } elseif ($this->access_profile === self::PROFILE_BLOCK_GAME_SOSMED) {
+            $tags[] = 'Pola A';
+        }
+        if ($this->is_blocked) {
+            $tags[] = 'Diblokir';
+        }
+        if (filled($this->simple_queue_group)) {
+            $tags[] = 'Queue: '.$this->simple_queue_group;
+        } elseif (filled($this->queue_name)) {
+            $tags[] = 'Queue: '.$this->queue_name;
+        }
+
+        return $tags;
+    }
+
+    public function hasRouterRegistration(): bool
+    {
+        return $this->routerRegistrationTags() !== [];
     }
 }

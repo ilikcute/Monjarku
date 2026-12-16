@@ -35,6 +35,7 @@ Route::middleware('auth')->group(function () {
     Route::post('/devices/{device}/block', [DeviceController::class, 'block'])->name('devices.block');
     Route::post('/devices/{device}/unblock', [DeviceController::class, 'unblock'])->name('devices.unblock');
     Route::post('/devices/{device}/access-profile', [DeviceController::class, 'setAccessProfile'])->name('devices.access-profile');
+    Route::post('/devices/{device}/resolve-duplicate', [DeviceController::class, 'resolveDuplicate'])->name('devices.resolve-duplicate');
 
     // Bandwidth analysis, categories & DNS bypass detection (FR-07, FR-08, FR-10)
     Route::get('/bandwidth', [BandwidthController::class, 'index'])->name('bandwidth.index');

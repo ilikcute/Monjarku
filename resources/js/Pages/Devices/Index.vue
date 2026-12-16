@@ -10,6 +10,7 @@ import { Ban, CheckCircle, Eye, Gauge, Layers, Pencil, Search, Shield, ShieldAle
 
 const props = defineProps({
     devices: { type: Object, required: true },
+    duplicateIpCount: { type: Number, default: 0 },
     filters: { type: Object, required: true },
     technicianMaxBlockMinutes: { type: Number, default: 60 },
     accessProfileOptions: { type: Array, default: () => [] },
@@ -142,6 +143,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <option value="offline">Offline</option>
                     <option value="limited">Dilimit</option>
                     <option value="queued_group">Terdaftar di Simple Queue (VIP / Prioritas)</option>
+                    <option value="duplicate_router">Duplikat Lintas Router ({{ duplicateIpCount }})</option>
                     <option value="restricted">Profil Akses Dibatasi (Pola A/B)</option>
                     <option value="block_game_sosmed">Pola A: Blokir Game &amp; Sosmed</option>
                     <option value="only_chat_google">Pola B: Hanya WA, Telegram &amp; Google</option>
@@ -210,7 +212,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                     </div>
                                 </td>
                                 <td class="px-4 py-3 font-mono text-xs">
-                                    <div class="font-semibold text-slate-800 dark:text-slate-200">{{ d.ip_address }}</div>
+                                    <div class="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                                        <span>{{ d.ip_address }}</span>
+                                        <span
+                                            v-if="d.duplicate_routers && d.duplicate_routers.length > 0"
+                                            class="inline-flex rounded bg-amber-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-800 dark:bg-amber-900/60 dark:text-amber-200"
+                                            :title="`Juga terdaftar di: ${d.duplicate_routers.map((r) => `${r.router_name} (${r.is_online ? 'Online' : 'Offline'}: ${(r.tags || []).join(', ')})`).join('; ')}`"
+                                        >
+                                            Duplikat ({{ d.duplicate_routers.length + 1 }} router)
+                                        </span>
+                                    </div>
                                     <div class="text-slate-400">{{ d.mac_address }}</div>
                                 </td>
                                 <td class="px-4 py-3">

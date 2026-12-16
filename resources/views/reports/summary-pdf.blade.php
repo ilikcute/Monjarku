@@ -262,5 +262,38 @@
             @endforelse
         </tbody>
     </table>
+
+    @if (!empty($report['duplicate_ips']))
+        <h2>8. Audit Duplikat IP Lintas Router ({{ count($report['duplicate_ips']) }} IP)</h2>
+        <table class="data">
+            <thead>
+                <tr>
+                    <th>Prioritas</th>
+                    <th>Alamat IP</th>
+                    <th>Konflik</th>
+                    <th>Saran Utama</th>
+                    <th>Terdaftar di Router</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach ($report['duplicate_ips'] as $dup)
+                    <tr>
+                        <td><span class="badge {{ $dup['severity'] }}">{{ strtoupper($dup['severity']) }}</span></td>
+                        <td><strong>{{ $dup['ip_address'] }}</strong></td>
+                        <td>{{ $dup['conflict_summary'] }}</td>
+                        <td>{{ $dup['recommended_router_name'] }}</td>
+                        <td>
+                            @foreach ($dup['entries'] as $entry)
+                                <div>
+                                    <strong>{{ $entry['router_name'] }}</strong> ({{ !empty($entry['is_online']) ? 'Online' : 'Offline' }}):
+                                    {{ implode(', ', $entry['tags'] ?? []) }}
+                                </div>
+                            @endforeach
+                        </td>
+                    </tr>
+                @endforeach
+            </tbody>
+        </table>
+    @endif
 </body>
 </html>

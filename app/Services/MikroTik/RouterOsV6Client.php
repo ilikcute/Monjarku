@@ -20,6 +20,8 @@ class RouterOsV6Client implements MikroTikClient
 
     public const BLOCK_LIST_NAME = 'netwatch-blocked';
 
+    public const ALLOWED_INTERNET_LIST_NAME = 'ALLOWED-INTERNET';
+
     public const PROFILE_LISTS = [
         Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-block-game-sosmed',
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-only-chat-google',
@@ -691,11 +693,21 @@ class RouterOsV6Client implements MikroTikClient
 
     public function removeBlockedAddress(Router $router, string $ip): void
     {
+        $this->removeAddressListEntry($router, self::BLOCK_LIST_NAME, $ip);
+    }
+
+    public function removeAllowedInternetAddress(Router $router, string $ip): void
+    {
+        $this->removeAddressListEntry($router, self::ALLOWED_INTERNET_LIST_NAME, $ip);
+    }
+
+    private function removeAddressListEntry(Router $router, string $listName, string $ip): void
+    {
         $this->assertValidIp($ip);
         $socket = $this->connectAndLogin($router, 'write');
         try {
             $existing = $this->command($socket, '/ip/firewall/address-list/print', [
-                '?list='.self::BLOCK_LIST_NAME,
+                '?list='.$listName,
                 '?address='.$ip,
                 '=.proplist=.id',
             ]);

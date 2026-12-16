@@ -1,5 +1,6 @@
 <?php
 
+use App\Contracts\MikroTikClient;
 use App\Models\AlertEvent;
 use App\Models\AuditLog;
 use App\Models\CategoryTrafficSample;
@@ -15,6 +16,7 @@ use App\Models\TrafficAggregate;
 use App\Models\TrafficMetric;
 use App\Models\User;
 use App\Services\DataRetentionService;
+use App\Services\PollingService;
 use App\Services\ReportService;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -399,4 +401,119 @@ it('handles malformed filter dates safely, respects router work-hours schedule, 
     } finally {
         Carbon::setTestNow();
     }
+});
+
+it('syncs ALLOWED-INTERNET, audits cross-router duplicate IPs, filters devices, and cleans duplicates with RBAC and audit logs', function () {
+    $admin = User::factory()->admin()->create();
+    $tech = User::factory()->technician()->create();
+
+    $r236 = Router::create([
+        'name' => 'MikroTik 236',
+        'host' => '172.31.253.236',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+    $r238 = Router::create([
+        'name' => 'MikroTik 238',
+        'host' => '172.31.253.238',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+
+    // Transit IP appearing passively in ARP on both routers (no whitelist/profile/queue) must NOT be flagged.
+    Device::create(['router_id' => $r236->id, 'ip_address' => '172.31.253.225', 'is_online' => true]);
+    Device::create(['router_id' => $r238->id, 'ip_address' => '172.31.253.225', 'is_online' => true]);
+
+    // Single-router IP (192.168.125.4 on 238 only) must NOT be flagged.
+    $singleOnly = Device::create([
+        'router_id' => $r238->id,
+        'ip_address' => '192.168.125.4',
+        'is_online' => true,
+        'is_internet_allowed' => true,
+        'access_profile' => Device::PROFILE_ONLY_CHAT_GOOGLE,
+    ]);
+
+    // Sync ALLOWED-INTERNET on 236 via PollingService (discovers offline whitelisted IP too).
+    $pollMock = Mockery::mock(MikroTikClient::class);
+    $pollMock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 4, 'memory_used_mb' => 64, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $pollMock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $pollMock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $pollMock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $pollMock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $pollMock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $pollMock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $pollMock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $pollMock->shouldReceive('fetchAddressListIps')->andReturn([
+        'ALLOWED-INTERNET' => ['192.168.25.182'],
+        'netwatch-blocked' => [],
+        'nw-dns-bypass' => [],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+        'nw-cat-game' => [],
+        'nw-cat-streaming' => [],
+        'nw-cat-sosmed' => [],
+    ]);
+    $pollMock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $pollMock);
+
+    app(PollingService::class)->pollRouter($r236);
+
+    $dev236 = Device::where('router_id', $r236->id)->where('ip_address', '192.168.25.182')->firstOrFail();
+    expect($dev236->is_internet_allowed)->toBeTrue();
+    $dev236->update(['is_online' => true, 'is_protected' => true, 'simple_queue_group' => '1.1 VIP & Server']);
+
+    // Duplicate registration of 192.168.25.182 on Router 238 (ALLOWED-INTERNET + stray Pola B).
+    $dev238 = Device::create([
+        'router_id' => $r238->id,
+        'ip_address' => '192.168.25.182',
+        'is_online' => false,
+        'is_internet_allowed' => true,
+        'access_profile' => Device::PROFILE_ONLY_CHAT_GOOGLE,
+        'access_profile_enforced' => true,
+    ]);
+
+    // Report must catch exactly 1 duplicate IP (192.168.25.182) and recommend MikroTik 236 as primary.
+    $report = app(ReportService::class)->build($r236, 'daily');
+    expect($report['summary']['duplicate_ip_count'])->toBe(1);
+    expect($report['duplicate_ips'])->toHaveCount(1);
+    expect($report['duplicate_ips'][0]['ip_address'])->toBe('192.168.25.182');
+    expect($report['duplicate_ips'][0]['severity'])->toBe('high');
+    expect($report['duplicate_ips'][0]['recommended_router_name'])->toBe('MikroTik 236');
+
+    // /devices?status=duplicate_router returns the conflicting rows and attaches duplicate_routers info.
+    $dupDevices = actingAs($admin)
+        ->get('/devices?status=duplicate_router&router_id=all')
+        ->assertOk()
+        ->inertiaProps('devices.data');
+    expect($dupDevices)->toHaveCount(2);
+    expect($dupDevices[0]['duplicate_routers'])->toHaveCount(1);
+
+    // PDF & Excel export succeed with duplicate_ips table/sheet included.
+    actingAs($admin)->get('/reports/export/pdf?period=daily')->assertOk();
+    actingAs($admin)->get('/reports/export/excel?period=daily')->assertOk();
+
+    // RBAC: Technician cannot resolve duplicates; Admin cannot wipe protected primary or non-duplicate IP.
+    $pollMock->shouldReceive('removeAllowedInternetAddress')->once()->with(Mockery::on(fn ($r) => $r->id === $r238->id), '192.168.25.182');
+    $pollMock->shouldReceive('setAccessProfileAddress')->once()->with(Mockery::on(fn ($r) => $r->id === $r238->id), '192.168.25.182', Device::PROFILE_NORMAL, Mockery::type('string'));
+
+    actingAs($tech)->post("/devices/{$dev238->id}/resolve-duplicate")->assertForbidden();
+    actingAs($admin)->post("/devices/{$dev236->id}/resolve-duplicate")->assertSessionHas('error');
+    actingAs($admin)->post("/devices/{$singleOnly->id}/resolve-duplicate")->assertSessionHas('error');
+
+    // Admin cleans stray duplicate on Router 238 -> removes ALLOWED-INTERNET & resets Pola B on 238.
+    actingAs($admin)
+        ->post("/devices/{$dev238->id}/resolve-duplicate")
+        ->assertRedirect()
+        ->assertSessionHas('success');
+
+    expect($dev238->fresh()->is_internet_allowed)->toBeFalse();
+    expect($dev238->fresh()->access_profile)->toBe(Device::PROFILE_NORMAL);
+    expect(AuditLog::where('action', 'resolve_duplicate_ip')->exists())->toBeTrue();
+    expect(app(ReportService::class)->duplicateIpAudit())->toBeEmpty();
 });

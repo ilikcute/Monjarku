@@ -70,6 +70,8 @@ interface MikroTikClient
 
     public function removeBlockedAddress(Router $router, string $ip): void;
 
+    public function removeAllowedInternetAddress(Router $router, string $ip): void;
+
     public function setAccessProfileAddress(Router $router, string $ip, string $profile, string $comment): void;
 
     /**

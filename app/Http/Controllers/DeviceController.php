@@ -6,6 +6,7 @@ use App\Models\Device;
 use App\Services\ActiveRouterResolver;
 use App\Services\AuditLogger;
 use App\Services\BandwidthCalculator;
+use App\Services\ReportService;
 use App\Services\RouterControlService;
 use DomainException;
 use Illuminate\Http\RedirectResponse;
@@ -21,6 +22,7 @@ class DeviceController extends Controller
         private readonly RouterControlService $control,
         private readonly AuditLogger $audit,
         private readonly ActiveRouterResolver $routerResolver,
+        private readonly ReportService $reports,
     ) {}
 
     public function index(Request $request): Response
@@ -31,6 +33,10 @@ class DeviceController extends Controller
         $status = (string) $request->query('status', 'all');
         $sortBy = (string) $request->query('sort', 'bandwidth');
         $direction = strtolower((string) $request->query('dir', 'desc')) === 'asc' ? 'asc' : 'desc';
+
+        $duplicateAudit = $this->reports->duplicateIpAudit();
+        $duplicatesByIp = collect($duplicateAudit)->keyBy('ip_address');
+        $duplicateIps = $duplicatesByIp->keys()->all();
 
         $query = Device::query()
             ->with('router:id,name')
@@ -53,6 +59,15 @@ class DeviceController extends Controller
             'limited' => $query->whereNotNull('bandwidth_limit_down'),
             'queued_group' => $query->whereNotNull('simple_queue_group'),
             'protected' => $query->where('is_protected', true),
+            'duplicate_router' => $query
+                ->whereIn('ip_address', $duplicateIps ?: ['__none__'])
+                ->where(function ($q) {
+                    $q->where('is_internet_allowed', true)
+                        ->orWhere('is_blocked', true)
+                        ->orWhere('access_profile', '!=', Device::PROFILE_NORMAL)
+                        ->orWhereNotNull('simple_queue_group')
+                        ->orWhereNotNull('queue_name');
+                }),
             'block_game_sosmed' => $query->where('access_profile', Device::PROFILE_BLOCK_GAME_SOSMED),
             'only_chat_google' => $query->where('access_profile', Device::PROFILE_ONLY_CHAT_GOOGLE),
             'restricted' => $query->where('access_profile', '!=', Device::PROFILE_NORMAL),
@@ -70,35 +85,48 @@ class DeviceController extends Controller
         $devices = $query->orderBy('id')->paginate(20)->withQueryString();
 
         return Inertia::render('Devices/Index', [
-            'devices' => $devices->through(fn (Device $d) => [
-                'id' => $d->id,
-                'router_id' => $d->router_id,
-                'router_name' => $d->router?->name ?? '-',
-                'ip_address' => $d->ip_address,
-                'mac_address' => $d->mac_address ?? '-',
-                'hostname' => $d->hostname ?? '-',
-                'custom_label' => $d->custom_label,
-                'display_name' => $d->displayName(),
-                'is_online' => $d->is_online,
-                'is_protected' => $d->is_protected,
-                'is_blocked' => $d->is_blocked,
-                'blocked_until' => $d->blocked_until?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y'),
-                'block_reason' => $d->block_reason,
-                'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
-                'access_profile_label' => $d->accessProfileLabel(),
-                'access_profile_reason' => $d->access_profile_reason,
-                'access_profile_schedule' => $d->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
-                'access_profile_enforced' => (bool) $d->access_profile_enforced,
-                'bandwidth_limit_up' => $d->bandwidth_limit_up,
-                'bandwidth_limit_down' => $d->bandwidth_limit_down,
-                'queue_name' => $d->queue_name,
-                'simple_queue_group' => $d->simple_queue_group,
-                'dns_bypass_suspected' => $d->dns_bypass_suspected,
-                'download_formatted' => $this->calculator->formatRate($d->current_rx_bps),
-                'upload_formatted' => $this->calculator->formatRate($d->current_tx_bps),
-                'total_bps' => $d->current_rx_bps + $d->current_tx_bps,
-                'last_seen_at' => $d->last_seen_at?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y') ?? '-',
-            ]),
+            'devices' => $devices->through(function (Device $d) use ($duplicatesByIp): array {
+                $dupGroup = $duplicatesByIp->get($d->ip_address);
+                $otherRouters = $dupGroup
+                    ? array_values(array_filter(
+                        $dupGroup['entries'] ?? [],
+                        fn (array $e) => (int) $e['router_id'] !== (int) $d->router_id
+                    ))
+                    : [];
+
+                return [
+                    'id' => $d->id,
+                    'router_id' => $d->router_id,
+                    'router_name' => $d->router?->name ?? '-',
+                    'ip_address' => $d->ip_address,
+                    'mac_address' => $d->mac_address ?? '-',
+                    'hostname' => $d->hostname ?? '-',
+                    'custom_label' => $d->custom_label,
+                    'display_name' => $d->displayName(),
+                    'is_online' => $d->is_online,
+                    'is_protected' => $d->is_protected,
+                    'is_internet_allowed' => (bool) $d->is_internet_allowed,
+                    'is_blocked' => $d->is_blocked,
+                    'blocked_until' => $d->blocked_until?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y'),
+                    'block_reason' => $d->block_reason,
+                    'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
+                    'access_profile_label' => $d->accessProfileLabel(),
+                    'access_profile_reason' => $d->access_profile_reason,
+                    'access_profile_schedule' => $d->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                    'access_profile_enforced' => (bool) $d->access_profile_enforced,
+                    'bandwidth_limit_up' => $d->bandwidth_limit_up,
+                    'bandwidth_limit_down' => $d->bandwidth_limit_down,
+                    'queue_name' => $d->queue_name,
+                    'simple_queue_group' => $d->simple_queue_group,
+                    'duplicate_routers' => $otherRouters,
+                    'dns_bypass_suspected' => $d->dns_bypass_suspected,
+                    'download_formatted' => $this->calculator->formatRate($d->current_rx_bps),
+                    'upload_formatted' => $this->calculator->formatRate($d->current_tx_bps),
+                    'total_bps' => $d->current_rx_bps + $d->current_tx_bps,
+                    'last_seen_at' => $d->last_seen_at?->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('H:i, d M Y') ?? '-',
+                ];
+            }),
+            'duplicateIpCount' => count($duplicateIps),
             'filters' => [
                 'search' => $search,
                 'status' => $status,
@@ -256,6 +284,24 @@ class DeviceController extends Controller
                 : '';
 
             return back()->with('success', "Profil akses {$updated->displayName()} diubah ke {$updated->accessProfileLabel()}{$schedSuffix}.");
+        } catch (DomainException $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function resolveDuplicate(Request $request, Device $device): RedirectResponse
+    {
+        Gate::authorize('manage-router');
+
+        try {
+            $routerName = $device->router?->name ?? 'router';
+            $ip = $device->ip_address;
+            $updated = $this->control->removeDuplicateRegistration($request->user(), $device);
+            $manualNote = filled($updated->simple_queue_group)
+                ? " Grup queue manual \"{$updated->simple_queue_group}\" perlu dihapus di Winbox bila tidak digunakan."
+                : '';
+
+            return back()->with('success', "Konfigurasi duplikat IP {$ip} di {$routerName} berhasil dibersihkan.{$manualNote}");
         } catch (DomainException $e) {
             return back()->with('error', $e->getMessage());
         }

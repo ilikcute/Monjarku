@@ -59,6 +59,7 @@ class ReportService
         $incidentSummary = $this->buildIncidents($routerIds, $start, $end);
         $topDomains = $this->buildTopDomains($routerIds, $categoryMeta, $start, $end);
         $deviceAnalytics = $this->buildDeviceAnalytics($routerIds, $isMulti, $categoryMeta, $start, $end);
+        $duplicateIps = $this->duplicateIpAudit();
         $routerComparison = $this->buildRouterComparison(
             $routers,
             $traffic['by_router'],
@@ -78,6 +79,7 @@ class ReportService
             $capacitySummary,
             $productivitySummary,
             $deviceAnalytics,
+            count($duplicateIps),
         );
 
         $policyRecommendations = $this->buildPolicyRecommendations(
@@ -107,6 +109,7 @@ class ReportService
             'work_hours_analysis' => $workHours,
             'policy_recommendations' => $policyRecommendations,
             'policy_candidates' => $deviceAnalytics['policy_candidates'],
+            'duplicate_ips' => $duplicateIps,
             'top_domains' => $topDomains,
             'router_comparison' => $routerComparison,
             'top_users' => $deviceAnalytics['top_users'],
@@ -114,6 +117,108 @@ class ReportService
             'hourly_pattern' => $traffic['hourly_pattern'],
             'incidents' => $incidentSummary['incidents'],
         ];
+    }
+
+    /**
+     * Audit IP addresses that have active MikroTik config registrations on more than 1 active router.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function duplicateIpAudit(): array
+    {
+        $activeRouterIds = Router::query()->where('is_active', true)->pluck('id')->all();
+        if (count($activeRouterIds) < 2) {
+            return [];
+        }
+
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+
+        /** @var Collection<int, Device> $registered */
+        $registered = Device::query()
+            ->with('router:id,name,host')
+            ->whereIn('router_id', $activeRouterIds)
+            ->where(function ($q) {
+                $q->where('is_internet_allowed', true)
+                    ->orWhere('is_blocked', true)
+                    ->orWhere('access_profile', '!=', Device::PROFILE_NORMAL)
+                    ->orWhereNotNull('simple_queue_group')
+                    ->orWhereNotNull('queue_name');
+            })
+            ->orderBy('ip_address')
+            ->orderBy('router_id')
+            ->get();
+
+        $duplicates = [];
+        foreach ($registered->groupBy('ip_address') as $ip => $group) {
+            if ($group->pluck('router_id')->unique()->count() < 2) {
+                continue;
+            }
+
+            $scored = $group->map(function (Device $d): array {
+                $score = ($d->is_internet_allowed ? 40 : 0)
+                    + (filled($d->simple_queue_group) ? 25 : 0)
+                    + ($d->is_online ? 20 : 0)
+                    + ($d->is_protected ? 10 : 0);
+
+                return [
+                    'device' => $d,
+                    'score' => $score,
+                    'seen_ts' => $d->last_seen_at?->getTimestamp() ?? 0,
+                ];
+            })->sort(fn (array $a, array $b) => [$b['score'], $b['seen_ts'], $a['device']->router_id] <=> [$a['score'], $a['seen_ts'], $b['device']->router_id])->values();
+
+            /** @var Device $primaryDevice */
+            $primaryDevice = $scored[0]['device'];
+            $allowedCount = $group->where('is_internet_allowed', true)->count();
+            $hasProfileMismatch = $group->pluck('access_profile')->unique()->count() > 1;
+            $severity = ($allowedCount >= 2 || $hasProfileMismatch) ? 'high' : 'medium';
+
+            $entries = $scored->map(function (array $item, int $idx) use ($tz): array {
+                /** @var Device $d */
+                $d = $item['device'];
+                $hasManualQueue = filled($d->simple_queue_group)
+                    || (filled($d->queue_name) && ! str_starts_with(strtolower((string) $d->queue_name), 'netwatch-'));
+
+                return [
+                    'device_id' => $d->id,
+                    'router_id' => $d->router_id,
+                    'router_name' => $d->router?->name ?? '-',
+                    'display_name' => $d->displayName(),
+                    'is_online' => (bool) $d->is_online,
+                    'is_protected' => (bool) $d->is_protected,
+                    'is_internet_allowed' => (bool) $d->is_internet_allowed,
+                    'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
+                    'access_profile_label' => $d->accessProfileLabel(),
+                    'is_blocked' => (bool) $d->is_blocked,
+                    'simple_queue_group' => $d->simple_queue_group,
+                    'queue_name' => $d->queue_name,
+                    'has_manual_queue' => $hasManualQueue,
+                    'tags' => $d->routerRegistrationTags(),
+                    'last_seen_at' => $d->last_seen_at?->timezone($tz)->format('H:i, d M Y') ?? '-',
+                    'is_recommended_primary' => $idx === 0,
+                ];
+            })->all();
+
+            $conflictSummary = $allowedCount >= 2
+                ? 'Whitelist ALLOWED-INTERNET ganda di '.$allowedCount.' router'
+                : ($hasProfileMismatch
+                    ? 'Profil akses tidak konsisten antar router'
+                    : 'Entri pembatasan/queue tercatat di '.$group->count().' router');
+
+            $duplicates[] = [
+                'ip_address' => (string) $ip,
+                'router_count' => $group->pluck('router_id')->unique()->count(),
+                'severity' => $severity,
+                'conflict_summary' => $conflictSummary,
+                'recommended_router_name' => $primaryDevice->router?->name ?? '-',
+                'entries' => $entries,
+            ];
+        }
+
+        usort($duplicates, fn (array $a, array $b) => [($b['severity'] === 'high' ? 1 : 0), $b['router_count'], ip2long($a['ip_address']) ?: 0]
+            <=> [($a['severity'] === 'high' ? 1 : 0), $a['router_count'], ip2long($b['ip_address']) ?: 0]);
+
+        return $duplicates;
     }
 
     /**
@@ -1044,6 +1149,7 @@ class ReportService
         array $capacity,
         array $productivity,
         array $deviceAnalytics,
+        int $duplicateIpCount = 0,
     ): array {
         $totalBytes = $traffic['total_download_bytes'] + $traffic['total_upload_bytes'];
 
@@ -1077,6 +1183,7 @@ class ReportService
             'active_devices_count' => $deviceAnalytics['active_devices_count'],
             'restricted_devices_count' => $deviceAnalytics['restricted_devices_count'],
             'dns_bypass_count' => $deviceAnalytics['dns_bypass_count'],
+            'duplicate_ip_count' => $duplicateIpCount,
         ];
     }
 
@@ -1193,6 +1300,18 @@ class ReportService
                 'title' => count($candidates).' Perangkat Memenuhi Kriteria Penyesuaian Kebijakan',
                 'detail' => 'Ditemukan perangkat dengan konsumsi hiburan tinggi, dominasi bandwidth, atau upaya bypass DNS tanpa pembatasan aktif.',
                 'action' => 'Tinjau tabel Matriks Kandidat Kebijakan di bawah dan terapkan Pola A, Pola B, atau Limit Bandwidth dari menu Perangkat.',
+            ];
+        }
+
+        // 7. Cross-router duplicate IP hygiene
+        $dupCount = (int) ($summary['duplicate_ip_count'] ?? 0);
+        if ($dupCount > 0) {
+            $recs[] = [
+                'level' => 'warning',
+                'category' => 'Audit IP Lintas Router',
+                'title' => "Ditemukan {$dupCount} IP Terdaftar di Lebih dari 1 Router",
+                'detail' => 'Sebagian IP tercatat pada whitelist ALLOWED-INTERNET, profil akses Pola A/B, blokir, atau Simple Queue di beberapa MikroTik sekaligus.',
+                'action' => 'Tinjau tabel Audit Duplikat IP Lintas Router di bawah dan bersihkan entri pada router yang bukan pemilik utamanya.',
             ];
         }
 

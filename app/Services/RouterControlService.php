@@ -405,4 +405,121 @@ class RouterControlService
 
         return $toggled;
     }
+
+    /**
+     * Remove stray whitelist/profile/block/netwatch-queue registrations for an IP duplicated on another active router.
+     */
+    public function removeDuplicateRegistration(User $actor, Device $device): Device
+    {
+        if (! $actor->isAdmin()) {
+            throw new DomainException('Hanya Administrator yang diizinkan membersihkan duplikat IP lintas router.');
+        }
+
+        if ($device->is_protected) {
+            throw new DomainException("Perangkat {$device->displayName()} di {$device->router->name} masuk Daftar Proteksi dan tidak dapat dihapus konfigurasinya.");
+        }
+
+        $existsElsewhere = Device::query()
+            ->where('ip_address', $device->ip_address)
+            ->where('router_id', '!=', $device->router_id)
+            ->whereHas('router', fn ($q) => $q->where('is_active', true))
+            ->where(function ($q) {
+                $q->where('is_internet_allowed', true)
+                    ->orWhere('is_blocked', true)
+                    ->orWhere('access_profile', '!=', Device::PROFILE_NORMAL)
+                    ->orWhereNotNull('simple_queue_group')
+                    ->orWhereNotNull('queue_name');
+            })
+            ->exists();
+
+        if (! $existsElsewhere) {
+            throw new DomainException("IP {$device->ip_address} tidak terdaftar di router aktif lain — tidak ada duplikat yang perlu dibersihkan.");
+        }
+
+        $router = $device->router;
+        $before = [
+            'router' => $router->name,
+            'is_internet_allowed' => (bool) $device->is_internet_allowed,
+            'access_profile' => $device->access_profile ?: Device::PROFILE_NORMAL,
+            'is_blocked' => (bool) $device->is_blocked,
+            'queue_name' => $device->queue_name,
+            'simple_queue_group' => $device->simple_queue_group,
+        ];
+
+        $removed = [];
+        try {
+            if ($device->is_internet_allowed) {
+                $this->client->removeAllowedInternetAddress($router, $device->ip_address);
+                $removed[] = 'ALLOWED-INTERNET';
+            }
+
+            if (($device->access_profile && $device->access_profile !== Device::PROFILE_NORMAL) || $device->access_profile_enforced) {
+                $this->client->setAccessProfileAddress(
+                    $router,
+                    $device->ip_address,
+                    Device::PROFILE_NORMAL,
+                    "NetWatch ({$actor->name}): hapus duplikat lintas router"
+                );
+                $removed[] = $device->accessProfileLabel();
+            }
+
+            if ($device->is_blocked) {
+                $this->client->removeBlockedAddress($router, $device->ip_address);
+                $removed[] = 'netwatch-blocked';
+            }
+
+            $clearQueue = false;
+            if ($device->queue_name && str_starts_with(strtolower($device->queue_name), 'netwatch-')) {
+                $this->client->removeSimpleQueue($router, $device->queue_name);
+                $removed[] = "Queue {$device->queue_name}";
+                $clearQueue = true;
+            }
+
+            $updates = [
+                'is_internet_allowed' => false,
+                'access_profile' => Device::PROFILE_NORMAL,
+                'access_profile_schedule' => Device::SCHEDULE_ALWAYS,
+                'access_profile_enforced' => false,
+                'access_profile_reason' => null,
+                'is_blocked' => false,
+                'blocked_until' => null,
+                'block_reason' => null,
+            ];
+            if ($clearQueue) {
+                $updates['queue_name'] = null;
+                $updates['bandwidth_limit_up'] = null;
+                $updates['bandwidth_limit_down'] = null;
+            }
+
+            $device->update($updates);
+
+            $manualNote = filled($device->simple_queue_group)
+                ? " Catatan: grup queue manual \"{$device->simple_queue_group}\" perlu dihapus manual di Winbox jika tidak dipakai."
+                : '';
+
+            $this->audit->record(
+                actor: $actor,
+                action: 'resolve_duplicate_ip',
+                targetType: 'device',
+                targetLabel: "{$device->displayName()} [{$device->ip_address}] @ {$router->name}",
+                beforeState: $before,
+                afterState: ['removed' => $removed],
+                notes: 'Pembersihan duplikat IP lintas router ('.implode(', ', $removed ?: ['sinkron DB']).').'.$manualNote,
+            );
+
+            return $device->fresh();
+        } catch (Throwable $e) {
+            $this->audit->record(
+                actor: $actor,
+                action: 'resolve_duplicate_ip',
+                targetType: 'device',
+                targetLabel: "{$device->displayName()} [{$device->ip_address}] @ {$router->name}",
+                beforeState: $before,
+                result: 'failed',
+                notes: $e->getMessage(),
+            );
+
+            throw new DomainException('Gagal membersihkan duplikat IP di MikroTik: '.$e->getMessage(), previous: $e);
+        }
+    }
 }

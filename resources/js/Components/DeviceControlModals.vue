@@ -174,6 +174,18 @@ function submitProfile() {
                     </span>
                 </div>
 
+                <div
+                    v-if="device.duplicate_routers && device.duplicate_routers.length > 0"
+                    class="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200"
+                >
+                    <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                        Peringatan Duplikat IP: <strong>{{ device.ip_address }}</strong> juga terdaftar di
+                        <strong>{{ device.duplicate_routers.map((r) => `${r.router_name} (${r.is_online ? 'Online' : 'Offline'})`).join(', ') }}</strong>.
+                        Pastikan Anda menerapkan kontrol pada router utama yang benar (bisa dibersihkan di menu Laporan).
+                    </span>
+                </div>
+
                 <!-- Limit Form -->
                 <form v-if="mode === 'limit'" class="space-y-4" @submit.prevent="submitLimit">
                 <div class="grid grid-cols-2 gap-3">

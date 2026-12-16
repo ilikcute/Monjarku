@@ -1047,7 +1047,11 @@ class PollingService
     private function safeFetchAddressLists(Router $router): ?array
     {
         $lists = array_merge(
-            [RouterOsV6Client::BLOCK_LIST_NAME, RouterOsV6Client::DNS_BYPASS_LIST_NAME],
+            [
+                RouterOsV6Client::BLOCK_LIST_NAME,
+                RouterOsV6Client::ALLOWED_INTERNET_LIST_NAME,
+                RouterOsV6Client::DNS_BYPASS_LIST_NAME,
+            ],
             array_values(RouterOsV6Client::PROFILE_LISTS),
             array_values(RouterOsV6Client::CATEGORY_LISTS),
         );
@@ -1067,17 +1071,37 @@ class PollingService
      * @param  array<string, array<int, string>>  $addressLists
      * @param  array<string, Device>  $devicesByIp
      */
-    private function syncAddressListStates(Router $router, array $addressLists, array $devicesByIp): void
+    private function syncAddressListStates(Router $router, array $addressLists, array &$devicesByIp): void
     {
         $blockedSet = array_fill_keys($addressLists[RouterOsV6Client::BLOCK_LIST_NAME] ?? [], true);
+        $allowedSet = array_fill_keys($addressLists[RouterOsV6Client::ALLOWED_INTERNET_LIST_NAME] ?? [], true);
         $polaASet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_BLOCK_GAME_SOSMED]] ?? [], true);
         $polaBSet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_ONLY_CHAT_GOOGLE]] ?? [], true);
 
-        $devices = Device::query()->where('router_id', $router->id)->get();
+        $devices = Device::query()->where('router_id', $router->id)->get()->keyBy('ip_address');
+
+        // Also register offline IPs that exist in router whitelist/profile/block lists so cross-router duplicates are never missed.
+        $configuredIps = array_keys($allowedSet + $blockedSet + $polaASet + $polaBSet);
+        foreach ($configuredIps as $ip) {
+            if (! $devices->has($ip) && $this->isPrivateLanIp($ip)) {
+                $created = Device::create([
+                    'router_id' => $router->id,
+                    'ip_address' => $ip,
+                    'is_online' => false,
+                ]);
+                $devices->put($ip, $created);
+                $devicesByIp[$ip] = $created;
+            }
+        }
 
         foreach ($devices as $device) {
             $ip = $device->ip_address;
             $updates = [];
+
+            $liveAllowed = isset($allowedSet[$ip]);
+            if ($liveAllowed !== (bool) $device->is_internet_allowed) {
+                $updates['is_internet_allowed'] = $liveAllowed;
+            }
 
             $liveBlocked = isset($blockedSet[$ip]);
             if ($liveBlocked !== (bool) $device->is_blocked) {

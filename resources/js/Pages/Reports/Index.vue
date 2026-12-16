@@ -20,6 +20,7 @@ import {
     Router as RouterIcon,
     ShieldAlert,
     SlidersHorizontal,
+    Trash2,
 } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -34,6 +35,19 @@ const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
 
 const modalMode = ref(null);
 const modalDevice = ref(null);
+const duplicateSearch = ref('');
+
+function resolveDuplicate(ip, entry) {
+    const tags = (entry.tags || []).join(', ');
+    if (
+        !confirm(
+            `Bersihkan konfigurasi duplikat IP ${ip} di ${entry.router_name} (${tags})?\n\nAksi ini menghapus entri ALLOWED-INTERNET / Pola A-B / Blokir / Queue NetWatch pada router tersebut saja.`
+        )
+    ) {
+        return;
+    }
+    router.post(`/devices/${entry.device_id}/resolve-duplicate`, {}, { preserveScroll: true });
+}
 
 function openCandidateControl(mode, candidate) {
     modalMode.value = mode;
@@ -122,6 +136,37 @@ const routerCompSort = useTableSort(() => props.report?.router_comparison ?? [],
     },
 });
 const sortedRouters = routerCompSort.sortedRows;
+
+const filteredDuplicateIps = computed(() => {
+    const list = props.report?.duplicate_ips ?? [];
+    const q = duplicateSearch.value.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+        (d) =>
+            d.ip_address.toLowerCase().includes(q) ||
+            d.conflict_summary.toLowerCase().includes(q) ||
+            (d.entries || []).some(
+                (e) =>
+                    e.router_name.toLowerCase().includes(q) ||
+                    e.display_name.toLowerCase().includes(q) ||
+                    (e.tags || []).some((t) => t.toLowerCase().includes(q))
+            )
+    );
+});
+
+const duplicateIpsSort = useTableSort(filteredDuplicateIps, {
+    columns: {
+        severity: {
+            getter: (d) => (d.severity === 'high' ? 2 : 1),
+            type: 'number',
+            defaultDirection: 'desc',
+        },
+        ip_address: { type: 'ip' },
+        router_count: { type: 'number', defaultDirection: 'desc' },
+        recommended_router_name: { type: 'string' },
+    },
+});
+const sortedDuplicateIps = duplicateIpsSort.sortedRows;
 
 const hourlyDatasets = computed(() => {
     const pattern = props.report?.hourly_pattern || [];
@@ -352,7 +397,7 @@ function healthLabel(status) {
                         <span class="text-xs text-slate-500">• {{ report.policy_candidates.length }} kandidat kebijakan</span>
                     </div>
                     <div class="mt-1 text-xs text-slate-500">
-                        Bypass DNS: <strong>{{ report.summary.dns_bypass_count }}x</strong> • Perangkat dibatasi: <strong>{{ report.summary.restricted_devices_count }}</strong>
+                        Bypass DNS: <strong>{{ report.summary.dns_bypass_count }}x</strong> • Dibatasi: <strong>{{ report.summary.restricted_devices_count }}</strong> • Duplikat IP: <strong :class="(report.summary.duplicate_ip_count || 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''">{{ report.summary.duplicate_ip_count || 0 }}</strong>
                     </div>
                 </div>
             </div>
@@ -454,6 +499,140 @@ function healthLabel(status) {
                                     <span :class="['inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold', healthBadgeClass(rc.health_status)]">
                                         {{ healthLabel(rc.health_status) }}
                                     </span>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- 2b. Cross-Router Duplicate IP Audit (1 IP = 1 Router) -->
+            <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div class="flex flex-col justify-between gap-3 border-b border-slate-200 px-5 py-3.5 sm:flex-row sm:items-center dark:border-slate-800">
+                    <div>
+                        <h2 class="flex items-center gap-2 text-base font-semibold">
+                            <AlertTriangle
+                                :class="[
+                                    'h-4 w-4',
+                                    (report.duplicate_ips?.length || 0) > 0 ? 'text-amber-500' : 'text-emerald-500',
+                                ]"
+                            />
+                            <span>Audit Duplikat IP Lintas Router (1 IP = 1 Router)</span>
+                            <span
+                                v-if="(report.duplicate_ips?.length || 0) > 0"
+                                class="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
+                            >
+                                {{ report.duplicate_ips.length }} IP Konflik
+                            </span>
+                        </h2>
+                        <p class="text-xs text-slate-500 dark:text-slate-400">
+                            Memeriksa IP yang terdaftar pada whitelist ALLOWED-INTERNET, Pola A/B, blokir, atau Simple Queue di lebih dari 1 MikroTik aktif sekaligus.
+                        </p>
+                    </div>
+                    <input
+                        v-if="(report.duplicate_ips?.length || 0) > 0"
+                        v-model="duplicateSearch"
+                        type="text"
+                        placeholder="Cari IP / router / tag..."
+                        class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs sm:w-56 dark:border-slate-700 dark:bg-slate-800"
+                    />
+                </div>
+                <div v-if="(report.duplicate_ips?.length || 0) === 0" class="flex items-center gap-2 px-5 py-5 text-sm text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 class="h-4 w-4 shrink-0" />
+                    <span>Tidak ada konflik — seluruh IP terdaftar rapi pada 1 router masing-masing.</span>
+                </div>
+                <div v-else class="overflow-x-auto">
+                    <table class="w-full text-left text-sm">
+                        <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-800/50">
+                            <tr>
+                                <SortableTh column="severity" :sorter="duplicateIpsSort" class="px-4 py-2.5">Prioritas</SortableTh>
+                                <SortableTh column="ip_address" :sorter="duplicateIpsSort" class="px-4 py-2.5">Alamat IP</SortableTh>
+                                <SortableTh column="router_count" :sorter="duplicateIpsSort" class="px-4 py-2.5">Ringkasan Konflik</SortableTh>
+                                <SortableTh column="recommended_router_name" :sorter="duplicateIpsSort" class="px-4 py-2.5">Saran Utama</SortableTh>
+                                <th class="px-4 py-2.5">Terdaftar di Router &amp; Aksi Penyesuaian</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                            <tr v-for="dup in sortedDuplicateIps" :key="dup.ip_address" class="align-top hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                <td class="px-4 py-3">
+                                    <span
+                                        :class="[
+                                            'inline-flex rounded px-2 py-0.5 text-[11px] font-bold uppercase',
+                                            dup.severity === 'high'
+                                                ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300'
+                                                : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300',
+                                        ]"
+                                    >
+                                        {{ dup.severity === 'high' ? 'Tinggi' : 'Sedang' }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3 font-mono text-xs font-bold text-slate-800 dark:text-slate-100">
+                                    {{ dup.ip_address }}
+                                    <div class="mt-0.5 font-sans text-[11px] font-normal text-slate-500">
+                                        {{ dup.router_count }} router
+                                    </div>
+                                </td>
+                                <td class="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                                    {{ dup.conflict_summary }}
+                                </td>
+                                <td class="px-4 py-3 text-xs">
+                                    <span class="inline-flex rounded bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                        {{ dup.recommended_router_name }}
+                                    </span>
+                                </td>
+                                <td class="px-4 py-3">
+                                    <div class="space-y-1.5">
+                                        <div
+                                            v-for="entry in dup.entries"
+                                            :key="entry.device_id"
+                                            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5 text-xs dark:border-slate-700/70 dark:bg-slate-800/50"
+                                        >
+                                            <div class="flex flex-wrap items-center gap-1.5">
+                                                <span class="font-semibold text-slate-800 dark:text-slate-100">{{ entry.router_name }}</span>
+                                                <span
+                                                    :class="[
+                                                        'rounded-full px-1.5 py-0.2 text-[10px] font-semibold',
+                                                        entry.is_online
+                                                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
+                                                            : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300',
+                                                    ]"
+                                                >
+                                                    {{ entry.is_online ? 'Online' : 'Offline' }}
+                                                </span>
+                                                <span
+                                                    v-if="entry.is_recommended_primary"
+                                                    class="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
+                                                >
+                                                    Saran Utama
+                                                </span>
+                                                <span
+                                                    v-for="tag in entry.tags"
+                                                    :key="tag"
+                                                    class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                                                >
+                                                    {{ tag }}
+                                                </span>
+                                                <span class="text-[11px] text-slate-400">({{ entry.last_seen_at }})</span>
+                                            </div>
+                                            <button
+                                                v-if="isAdmin && !entry.is_protected"
+                                                type="button"
+                                                :class="[
+                                                    'inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors',
+                                                    entry.is_recommended_primary
+                                                        ? 'border border-slate-300 text-slate-600 hover:bg-rose-50 hover:text-rose-700 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-rose-950/50 dark:hover:text-rose-300'
+                                                        : 'bg-rose-600 text-white hover:bg-rose-700',
+                                                ]"
+                                                @click="resolveDuplicate(dup.ip_address, entry)"
+                                            >
+                                                <Trash2 class="h-3 w-3" />
+                                                Hapus dari {{ entry.router_name }}
+                                            </button>
+                                            <span v-else-if="entry.is_protected" class="text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                                                Terproteksi
+                                            </span>
+                                        </div>
+                                    </div>
                                 </td>
                             </tr>
                         </tbody>

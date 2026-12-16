@@ -191,6 +191,26 @@ class ReportExporter
                     $inc['message'],
                 ]));
             }
+
+            // Sheet 8: Duplikat IP Lintas Router
+            $writer->addNewSheetAndMakeItCurrent()->setName('Duplikat IP Router');
+            $writer->addRow(Row::fromValues(['Prioritas', 'Alamat IP', 'Jumlah Router', 'Ringkasan Konflik', 'Saran Router Utama', 'Detail Konfigurasi per Router']));
+            foreach ($report['duplicate_ips'] ?? [] as $dup) {
+                $detailParts = [];
+                foreach ($dup['entries'] ?? [] as $entry) {
+                    $statusText = ! empty($entry['is_online']) ? 'Online' : 'Offline';
+                    $tagsText = implode(', ', $entry['tags'] ?? []);
+                    $detailParts[] = "{$entry['router_name']} ({$statusText}): {$tagsText}";
+                }
+                $writer->addRow(Row::fromValues([
+                    strtoupper((string) $dup['severity']),
+                    $dup['ip_address'],
+                    $dup['router_count'],
+                    $dup['conflict_summary'],
+                    $dup['recommended_router_name'],
+                    implode(' | ', $detailParts),
+                ]));
+            }
         });
     }
 
