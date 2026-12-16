@@ -10,6 +10,7 @@ use App\Services\RouterControlService;
 use App\Services\TelegramNotifier;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schedule;
 
 Artisan::command('netwatch:poll', function (PollingService $polling, RouterControlService $control): void {
@@ -18,9 +19,10 @@ Artisan::command('netwatch:poll', function (PollingService $polling, RouterContr
     foreach ($routers as $router) {
         $result = $polling->pollRouter($router);
         $unblocked = $control->expireTemporaryBlocks($router);
+        $scheduled = $control->syncScheduledAccessProfiles($router);
 
         $status = $result['ok'] ? 'OK' : ($result['skipped'] ?? false ? 'SKIPPED' : 'OFFLINE: '.($result['error'] ?? ''));
-        $this->line("[{$router->name}] Poll: {$status} | Auto-unblock: {$unblocked}");
+        $this->line("[{$router->name}] Poll: {$status} | Auto-unblock: {$unblocked} | Auto-jadwal: {$scheduled}");
     }
 })->purpose('Ambil metrik traffic, perangkat, koneksi, DNS, dan ISP dari MikroTik (FR-03).');
 
@@ -61,17 +63,29 @@ Artisan::command('netwatch:send-scheduled-report', function (ReportService $repo
 
         $dailyHour = substr($setting->daily_report_time, 0, 2).':00';
         $dailyKey = "netwatch:scheduled-report:{$setting->id}:daily:{$now->toDateString()}";
-        if ($setting->daily_report_enabled && $dailyHour === $currentHour && Cache::add($dailyKey, true, now()->addHours(25))) {
-            $report = $reports->build($setting->router, 'daily');
-            $telegram->send($setting, $reports->formatTelegramSummary($report));
-            $this->line("[{$setting->router->name}] Laporan harian terkirim ke Telegram.");
+        if ($setting->daily_report_enabled && $dailyHour === $currentHour && ! Cache::has($dailyKey)) {
+            try {
+                $report = $reports->build($setting->router, 'daily');
+                $telegram->send($setting, $reports->formatTelegramSummary($report));
+                Cache::put($dailyKey, true, now()->addHours(25));
+                $this->line("[{$setting->router->name}] Laporan harian terkirim ke Telegram.");
+            } catch (Throwable $e) {
+                Log::warning("Scheduled daily Telegram report failed for {$setting->router->name}: {$e->getMessage()}");
+                $this->error("[{$setting->router->name}] Gagal kirim laporan harian: {$e->getMessage()}");
+            }
         }
 
         $weeklyKey = "netwatch:scheduled-report:{$setting->id}:weekly:{$now->format('o-W')}";
-        if ($setting->weekly_report_enabled && $setting->weekly_report_day === $currentDow && $dailyHour === $currentHour && Cache::add($weeklyKey, true, now()->addDays(8))) {
-            $report = $reports->build($setting->router, 'weekly');
-            $telegram->send($setting, $reports->formatTelegramSummary($report));
-            $this->line("[{$setting->router->name}] Laporan mingguan terkirim ke Telegram.");
+        if ($setting->weekly_report_enabled && $setting->weekly_report_day === $currentDow && $dailyHour === $currentHour && ! Cache::has($weeklyKey)) {
+            try {
+                $report = $reports->build($setting->router, 'weekly');
+                $telegram->send($setting, $reports->formatTelegramSummary($report));
+                Cache::put($weeklyKey, true, now()->addDays(8));
+                $this->line("[{$setting->router->name}] Laporan mingguan terkirim ke Telegram.");
+            } catch (Throwable $e) {
+                Log::warning("Scheduled weekly Telegram report failed for {$setting->router->name}: {$e->getMessage()}");
+                $this->error("[{$setting->router->name}] Gagal kirim laporan mingguan: {$e->getMessage()}");
+            }
         }
     }
 })->purpose('Kirim ringkasan laporan harian/mingguan otomatis ke Telegram (FR-19).');

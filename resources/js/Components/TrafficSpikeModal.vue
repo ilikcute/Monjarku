@@ -1,7 +1,7 @@
 <script setup>
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, onMounted } from 'vue';
 import { Link } from '@inertiajs/vue3';
-import { Activity, ArrowRight, Ban, Clock, ExternalLink, Eye, Gauge, Globe, Layers, X } from 'lucide-vue-next';
+import { Activity, ArrowRight, Ban, Clock, ExternalLink, Eye, Gauge, Globe, Layers, SlidersHorizontal, X } from 'lucide-vue-next';
 
 const props = defineProps({
     open: { type: Boolean, default: false },
@@ -15,6 +15,15 @@ const props = defineProps({
 });
 
 const emit = defineEmits(['close', 'control']);
+
+function onKeydown(e) {
+    if (e.key === 'Escape' && props.open) {
+        emit('close');
+    }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 const bandwidthUrl = computed(() => {
     const start = props.payload?.window?.start || props.pointInfo?.bucket?.start;
@@ -45,6 +54,8 @@ function formatPointRate(bps) {
     <div
         v-if="open"
         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+        role="dialog"
+        aria-modal="true"
         @click.self="emit('close')"
     >
         <div class="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
@@ -77,6 +88,7 @@ function formatPointRate(bps) {
                 <button
                     type="button"
                     class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+                    aria-label="Tutup detail grafik"
                     @click="emit('close')"
                 >
                     <X class="h-4 w-4" />
@@ -179,6 +191,15 @@ function formatPointRate(bps) {
                                                 <button
                                                     v-if="isAdmin && !u.is_protected"
                                                     type="button"
+                                                    class="rounded border border-indigo-200 bg-indigo-50 p-1 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                                    title="Atur profil akses (Pola A / Pola B)"
+                                                    @click="emit('control', 'profile', { ...u, id: u.device_id })"
+                                                >
+                                                    <SlidersHorizontal class="h-3.5 w-3.5" />
+                                                </button>
+                                                <button
+                                                    v-if="isAdmin && !u.is_protected"
+                                                    type="button"
                                                     class="rounded border border-amber-200 bg-amber-50 p-1 text-amber-700 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
                                                     title="Atur batas bandwidth"
                                                     @click="emit('control', 'limit', { ...u, id: u.device_id })"
@@ -186,7 +207,7 @@ function formatPointRate(bps) {
                                                     <Gauge class="h-3.5 w-3.5" />
                                                 </button>
                                                 <button
-                                                    v-if="isAdmin && !u.is_protected && !u.is_blocked"
+                                                    v-if="!u.is_protected && !u.is_blocked"
                                                     type="button"
                                                     class="rounded border border-rose-200 bg-rose-50 p-1 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
                                                     title="Blokir perangkat"

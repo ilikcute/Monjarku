@@ -46,6 +46,13 @@ it('skips comma-separated multi-IP group queues and subnet queues in fetchSimple
                     'max-limit' => '3000000/10000000',
                 ],
                 [
+                    'name' => 'disabled-limit',
+                    'target' => '192.168.25.188/32',
+                    'bytes' => '9000/18000',
+                    'max-limit' => '1000000/2000000',
+                    'disabled' => 'true',
+                ],
+                [
                     'name' => 'single-host-no-prefix',
                     'target' => '192.168.25.99',
                     'bytes' => '1000/2000',
@@ -60,7 +67,7 @@ it('skips comma-separated multi-IP group queues and subnet queues in fetchSimple
     expect($captured)->toBe([
         'mode' => 'read',
         'command' => '/queue/simple/print',
-        'params' => ['=.proplist=name,target,bytes,max-limit'],
+        'params' => ['=.proplist=name,target,bytes,max-limit,disabled'],
     ]);
 
     expect($queues)->toHaveCount(2);
@@ -102,4 +109,24 @@ it('ignores invalid, empty, network, broadcast, and non-32 targets in parseSimpl
     expect($parsed[0]['tx_bytes'])->toBe(512);
     expect($parsed[0]['max_limit_up'])->toBe('512k');
     expect($parsed[0]['max_limit_down'])->toBe('2M');
+});
+
+it('places per-host /32 simple queues after local bypass queues and before PCQ subnet catch-all queues', function () {
+    $client = new RouterOsV6Client;
+
+    $rows = [
+        ['.id' => '*1', 'name' => '0. Bypass Lokal 192.168', 'target' => '192.168.48.0/24', 'dst' => '192.168.0.0/16', 'disabled' => 'false'],
+        ['.id' => '*2', 'name' => '0. Bypass HO 172.16', 'target' => '192.168.48.0/24', 'dst' => '172.16.0.0/12', 'disabled' => 'false'],
+        ['.id' => '*3', 'name' => 'disabled-subnet', 'target' => '192.168.48.0/24', 'dst' => '', 'disabled' => 'true'],
+        ['.id' => '*4', 'name' => '1. Total Internet 2-ISP (237)', 'target' => '192.168.48.0/24', 'dst' => '', 'disabled' => 'false'],
+        ['.id' => '*5', 'name' => '1.4 Semua Staf Umum (PCQ)', 'target' => '192.168.48.0/24', 'dst' => '', 'disabled' => 'false'],
+    ];
+
+    expect($client->findSimpleQueueInsertBefore($rows, '192.168.48.77'))->toBe([
+        'id' => '*4',
+        'index' => 3,
+    ]);
+
+    // IP outside 192.168.48.0/24 returns null unless a broader catch-all (e.g. 0.0.0.0/0) exists.
+    expect($client->findSimpleQueueInsertBefore($rows, '10.99.0.5'))->toBeNull();
 });

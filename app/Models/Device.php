@@ -14,11 +14,17 @@ class Device extends Model
 
     public const PROFILE_ONLY_CHAT_GOOGLE = 'only_chat_google';
 
+    public const SCHEDULE_ALWAYS = 'always';
+
+    public const SCHEDULE_WORK_HOURS = 'work_hours';
+
     protected $attributes = [
         'is_online' => false,
         'is_protected' => false,
         'is_blocked' => false,
         'access_profile' => self::PROFILE_NORMAL,
+        'access_profile_schedule' => self::SCHEDULE_ALWAYS,
+        'access_profile_enforced' => false,
         'dns_bypass_suspected' => false,
         'last_rx_bytes' => 0,
         'last_tx_bytes' => 0,
@@ -39,6 +45,8 @@ class Device extends Model
         'block_reason',
         'access_profile',
         'access_profile_reason',
+        'access_profile_schedule',
+        'access_profile_enforced',
         'bandwidth_limit_up',
         'bandwidth_limit_down',
         'queue_name',
@@ -57,6 +65,7 @@ class Device extends Model
             'is_protected' => 'boolean',
             'is_blocked' => 'boolean',
             'blocked_until' => 'datetime',
+            'access_profile_enforced' => 'boolean',
             'dns_bypass_suspected' => 'boolean',
             'last_rx_bytes' => 'integer',
             'last_tx_bytes' => 'integer',

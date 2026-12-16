@@ -7,6 +7,7 @@ use App\Models\Device;
 use App\Models\DeviceTrafficSample;
 use App\Models\NotificationSetting;
 use App\Models\Router;
+use App\Models\TrafficMetric;
 use App\Services\AlertEvaluatorService;
 use App\Services\TelegramNotifier;
 use Illuminate\Support\Facades\Http;
@@ -161,4 +162,56 @@ it('requires sustained user bandwidth above threshold for duration_minutes befor
     expect($events)->toHaveCount(1);
     expect($events[0]->event_type)->toBe('triggered');
     expect($events[0]->message)->toContain('selama 3 menit');
+});
+
+it('sums multi-WAN interface bandwidth per minute instead of averaging when evaluating WAN saturation alerts', function () {
+    Queue::fake();
+
+    $router = Router::create([
+        'name' => 'MikroTik 237',
+        'host' => '172.31.253.237',
+        'port' => 8728,
+        'wan_interface' => 'ether2-ISP1,ether9-ISP2',
+        'wan_capacity_mbps' => 150,
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+
+    AlertRule::create([
+        'router_id' => $router->id,
+        'name' => 'Bandwidth WAN Hampir Penuh',
+        'metric_type' => AlertRule::METRIC_WAN_BANDWIDTH,
+        'threshold_value' => 85,
+        'duration_minutes' => 1,
+        'cooldown_minutes' => 15,
+        'is_active' => true,
+    ]);
+
+    $ts = now()->startOfMinute();
+    // Combined load = 98 + 48 = 146 Mbps (97.3% of 150M). Averaging would falsely report 73 Mbps (48.7%).
+    TrafficMetric::create([
+        'router_id' => $router->id,
+        'interface_name' => 'ether2-ISP1',
+        'rx_bytes_counter' => 10_000,
+        'tx_bytes_counter' => 2_000,
+        'rx_bps' => 98_000_000,
+        'tx_bps' => 5_000_000,
+        'recorded_at' => $ts,
+    ]);
+    TrafficMetric::create([
+        'router_id' => $router->id,
+        'interface_name' => 'ether9-ISP2',
+        'rx_bytes_counter' => 10_000,
+        'tx_bytes_counter' => 2_000,
+        'rx_bps' => 48_000_000,
+        'tx_bps' => 3_000_000,
+        'recorded_at' => $ts,
+    ]);
+
+    $events = app(AlertEvaluatorService::class)->evaluate($router);
+
+    expect($events)->toHaveCount(1);
+    expect($events[0]->event_type)->toBe('triggered');
+    expect($events[0]->severity)->toBe('critical');
+    expect($events[0]->current_value)->toBe('97.3%');
 });

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Head, Link, router, useForm, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import DeviceControlModals from '@/Components/DeviceControlModals.vue';
@@ -87,6 +87,15 @@ function unblock(device) {
     if (!confirm(`Izinkan kembali akses jaringan untuk ${device.display_name} (${device.ip_address})?`)) return;
     router.post(`/devices/${device.id}/unblock`, {}, { preserveScroll: true });
 }
+
+function onKeydown(e) {
+    if (e.key === 'Escape' && editingDevice.value) {
+        editingDevice.value = null;
+    }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>
@@ -228,6 +237,9 @@ function unblock(device) {
                                             >
                                                 {{ d.access_profile_label }}
                                             </span>
+                                            <div v-if="d.access_profile_schedule === 'work_hours'" class="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                                                Jam Kerja • {{ d.access_profile_enforced ? 'Aktif' : 'Longgar (Luar Jam)' }}
+                                            </div>
                                             <div v-if="d.access_profile_reason" class="text-[11px] text-slate-400">{{ d.access_profile_reason }}</div>
                                         </div>
 
@@ -336,12 +348,14 @@ function unblock(device) {
         <div
             v-if="editingDevice"
             class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+            role="dialog"
+            aria-modal="true"
             @click.self="editingDevice = null"
         >
             <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
                 <div class="mb-4 flex items-center justify-between">
                     <h3 class="text-base font-semibold">Edit Label &amp; Proteksi Perangkat</h3>
-                    <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" @click="editingDevice = null">
+                    <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Tutup dialog" @click="editingDevice = null">
                         <X class="h-5 w-5" />
                     </button>
                 </div>

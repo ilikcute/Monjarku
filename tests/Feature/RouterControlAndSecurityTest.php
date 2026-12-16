@@ -5,6 +5,9 @@ use App\Models\AuditLog;
 use App\Models\Device;
 use App\Models\Router;
 use App\Models\User;
+use App\Services\RouterControlService;
+use App\Services\RouterOsScriptGenerator;
+use Illuminate\Support\Carbon;
 
 use function Pest\Laravel\actingAs;
 
@@ -179,4 +182,62 @@ it('applies Pola A and Pola B access profiles with RBAC, protection guard, filte
     expect($device->fresh()->access_profile)->toBe(Device::PROFILE_NORMAL);
     expect($device->fresh()->access_profile_reason)->toBeNull();
     expect(AuditLog::where('action', 'set_access_profile')->where('result', 'success')->count())->toBe(3);
+});
+
+it('enforces and relaxes work-hours scheduled access profiles automatically based on router schedule', function () {
+    [$admin, , $router, $device] = seedControlScenario();
+    $router->update([
+        'work_hours_start' => '08:00',
+        'work_hours_end' => '17:00',
+        'work_hours_days' => [1, 2, 3, 4, 5],
+    ]);
+
+    // Simulate Wednesday 20:00 WIB (outside work hours): saving work_hours profile stores config but writes NORMAL to router.
+    Carbon::setTestNow(Carbon::create(2026, 12, 16, 20, 0, 0, 'Asia/Jakarta'));
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_NORMAL, Mockery::type('string'));
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_BLOCK_GAME_SOSMED, Mockery::type('string'));
+    $mock->shouldReceive('setAccessProfileAddress')
+        ->once()
+        ->with(Mockery::on(fn (Router $r) => $r->id === $router->id), '192.168.88.50', Device::PROFILE_NORMAL, Mockery::type('string'));
+    app()->instance(MikroTikClient::class, $mock);
+
+    actingAs($admin)
+        ->post("/devices/{$device->id}/access-profile", [
+            'access_profile' => Device::PROFILE_BLOCK_GAME_SOSMED,
+            'access_profile_schedule' => Device::SCHEDULE_WORK_HOURS,
+            'reason' => 'Otomatis jam kerja',
+        ])
+        ->assertSessionHas('success');
+
+    expect($device->fresh()->access_profile)->toBe(Device::PROFILE_BLOCK_GAME_SOSMED);
+    expect($device->fresh()->access_profile_schedule)->toBe(Device::SCHEDULE_WORK_HOURS);
+    expect($device->fresh()->access_profile_enforced)->toBeFalse();
+
+    // Advance to Thursday 09:00 WIB (inside work hours) -> scheduler enforces Pola A automatically.
+    Carbon::setTestNow(Carbon::create(2026, 12, 17, 9, 0, 0, 'Asia/Jakarta'));
+    expect(app(RouterControlService::class)->syncScheduledAccessProfiles($router->fresh()))->toBe(1);
+    expect($device->fresh()->access_profile_enforced)->toBeTrue();
+
+    // Advance to Thursday 18:00 WIB (outside work hours) -> scheduler relaxes Pola A automatically.
+    Carbon::setTestNow(Carbon::create(2026, 12, 17, 18, 0, 0, 'Asia/Jakarta'));
+    expect(app(RouterControlService::class)->syncScheduledAccessProfiles($router->fresh()))->toBe(1);
+    expect($device->fresh()->access_profile_enforced)->toBeFalse();
+
+    Carbon::setTestNow();
+});
+
+it('generates hardened MikroTik setup scripts that restrict DNS redirect to LAN and drop WAN DNS input', function () {
+    $router = new Router(['name' => 'Cabang Baru', 'host' => '172.31.253.239', 'port' => 8728, 'use_ssl' => false]);
+    $script = app(RouterOsScriptGenerator::class)->generate($router, '192.168.25.50');
+
+    expect($script)->toContain('in-interface-list=LAN protocol=udp dst-port=53 action=redirect');
+    expect($script)->toContain('in-interface-list=LAN protocol=tcp dst-port=53 action=redirect');
+    expect($script)->toContain('chain=input in-interface-list=WAN protocol=udp dst-port=53 action=drop');
+    expect($script)->toContain('address=149.112.112.112');
 });

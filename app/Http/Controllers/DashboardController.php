@@ -134,6 +134,38 @@ class DashboardController extends Controller
             ->get()
             ->keyBy('router_id');
 
+        // Batch-load latest WAN traffic & ISP ping rows across all routers to eliminate per-interface/target N+1 queries.
+        $allWanIfaces = $routers->flatMap(fn (Router $r) => $r->wanInterfaces())->unique()->values()->all();
+        $latestMetricIds = $allWanIfaces !== []
+            ? TrafficMetric::query()
+                ->selectRaw('MAX(id) as max_id')
+                ->whereIn('router_id', $routerIds)
+                ->whereIn('interface_name', $allWanIfaces)
+                ->groupBy('router_id', 'interface_name')
+                ->pluck('max_id')
+            : collect();
+        $latestMetricsByKey = $latestMetricIds->isNotEmpty()
+            ? TrafficMetric::query()
+                ->select(['router_id', 'interface_name', 'rx_bps', 'tx_bps'])
+                ->whereIn('id', $latestMetricIds)
+                ->get()
+                ->keyBy(fn (TrafficMetric $m) => "{$m->router_id}|{$m->interface_name}")
+            : collect();
+
+        $allTargetsList = $routers->flatMap(fn (Router $r) => $r->isp_ping_targets ?: ['8.8.8.8'])->unique()->values()->all();
+        $latestIspIds = IspLinkCheck::query()
+            ->selectRaw('MAX(id) as max_id')
+            ->whereIn('router_id', $routerIds)
+            ->whereIn('target', $allTargetsList)
+            ->groupBy('router_id', 'target')
+            ->pluck('max_id');
+        $latestIspByKey = $latestIspIds->isNotEmpty()
+            ? IspLinkCheck::query()
+                ->whereIn('id', $latestIspIds)
+                ->get()
+                ->keyBy(fn (IspLinkCheck $c) => "{$c->router_id}|{$c->target}")
+            : collect();
+
         foreach ($routers as $router) {
             $wanInterfaces = $router->wanInterfaces();
             $monitored = array_values(array_unique(array_merge(
@@ -185,12 +217,7 @@ class DashboardController extends Controller
             $rWanRx = 0;
             $rWanTx = 0;
             foreach ($wanInterfaces as $wanIface) {
-                $latest = TrafficMetric::query()
-                    ->where('router_id', $router->id)
-                    ->where('interface_name', $wanIface)
-                    ->orderByDesc('recorded_at')
-                    ->orderByDesc('id')
-                    ->first();
+                $latest = $latestMetricsByKey->get("{$router->id}|{$wanIface}");
 
                 if ($latest) {
                     $rWanRx += $latest->rx_bps;
@@ -206,13 +233,10 @@ class DashboardController extends Controller
             $rUtil = round((max($rWanRx, $rWanTx) / $rCapBps) * 100, 1);
 
             $ispTargets = $router->isp_ping_targets ?: ['8.8.8.8'];
-            $ispChecks = collect($ispTargets)->map(fn (string $t) => IspLinkCheck::query()
-                ->where('router_id', $router->id)
-                ->where('target', $t)
-                ->orderByDesc('checked_at')
-                ->orderByDesc('id')
-                ->first()
-            )->filter()->values();
+            $ispChecks = collect($ispTargets)
+                ->map(fn (string $t) => $latestIspByKey->get("{$router->id}|{$t}"))
+                ->filter()
+                ->values();
 
             $rIspUp = $ispChecks->isEmpty() || $ispChecks->contains(fn (IspLinkCheck $c) => $c->status === 'up');
             $rLatency = $ispChecks->whereNotNull('latency_ms')->avg('latency_ms');
@@ -352,6 +376,11 @@ class DashboardController extends Controller
                 'percent' => round(($total / $totalUserBps) * 100, 1),
                 'is_protected' => $d->is_protected,
                 'is_blocked' => $d->is_blocked,
+                'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
+                'access_profile_label' => $d->accessProfileLabel(),
+                'access_profile_reason' => $d->access_profile_reason,
+                'access_profile_schedule' => $d->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                'access_profile_enforced' => (bool) $d->access_profile_enforced,
                 'bandwidth_limit_up' => $d->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d->bandwidth_limit_down,
                 'dns_bypass_suspected' => $d->dns_bypass_suspected,

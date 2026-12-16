@@ -28,6 +28,7 @@ import {
     Router as RouterIcon,
     Rows3,
     ShieldAlert,
+    SlidersHorizontal,
 } from 'lucide-vue-next';
 
 const props = defineProps({
@@ -46,6 +47,7 @@ const activeInterface = ref(props.selectedInterface || props.initialData?.active
 const routerInterfaces = ref({});
 const multiChartLayout = ref('grid');
 const refreshing = ref(false);
+const syncError = ref(null);
 const modalMode = ref(null);
 const modalDevice = ref(null);
 const spikeModalOpen = ref(false);
@@ -106,15 +108,23 @@ async function fetchMetrics() {
         const res = await fetch(`/api/dashboard/metrics?${params.toString()}`, {
             headers: { Accept: 'application/json' },
         });
+        if (res.status === 401 || res.status === 419) {
+            syncError.value = 'Sesi login telah berakhir. Memuat ulang halaman login...';
+            window.location.href = '/login';
+            return;
+        }
         if (res.ok) {
             const json = await res.json();
             if (json.data) {
                 data.value = json.data;
                 syncRouterInterfaces(json.data);
+                syncError.value = null;
             }
+        } else {
+            syncError.value = `Gagal menyinkronkan data (HTTP ${res.status}). Menampilkan data terakhir.`;
         }
     } catch {
-        // Keep last visible data on transient network errors (NFR Keandalan).
+        syncError.value = 'Koneksi ke server terputus saat pembaruan otomatis — menampilkan data terakhir.';
     } finally {
         refreshing.value = false;
     }
@@ -241,6 +251,19 @@ const statusClasses = computed(() => {
         </div>
 
         <div v-else class="space-y-6">
+            <div
+                v-if="syncError"
+                class="flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+                <span class="flex items-center gap-2">
+                    <AlertTriangle class="h-4 w-4 shrink-0" />
+                    {{ syncError }}
+                </span>
+                <button type="button" class="rounded border border-amber-400/50 px-2 py-0.5 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40" @click="fetchMetrics">
+                    Coba Lagi
+                </button>
+            </div>
+
             <!-- Status Banner + Auto Refresh Controls -->
             <div :class="['flex flex-col justify-between gap-4 rounded-xl border p-4 sm:flex-row sm:items-center', statusClasses]">
                 <div class="flex items-start gap-3">
@@ -727,6 +750,15 @@ const statusClasses = computed(() => {
                                             >
                                                 <Eye class="h-3.5 w-3.5" />
                                             </Link>
+                                            <button
+                                                v-if="isAdmin && !u.is_protected"
+                                                type="button"
+                                                class="rounded-md border border-indigo-200 bg-indigo-50 p-1.5 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                                title="Atur profil akses (Pola A / Pola B)"
+                                                @click="openControl('profile', u)"
+                                            >
+                                                <SlidersHorizontal class="h-3.5 w-3.5" />
+                                            </button>
                                             <button
                                                 v-if="isAdmin && !u.is_protected"
                                                 type="button"

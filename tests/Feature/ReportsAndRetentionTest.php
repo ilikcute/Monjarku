@@ -1,5 +1,7 @@
 <?php
 
+use App\Models\AlertEvent;
+use App\Models\AuditLog;
 use App\Models\CategoryTrafficSample;
 use App\Models\Device;
 use App\Models\DeviceTrafficSample;
@@ -12,6 +14,7 @@ use App\Models\TrafficAggregate;
 use App\Models\TrafficMetric;
 use App\Models\User;
 use App\Services\DataRetentionService;
+use Illuminate\Support\Carbon;
 
 use function Pest\Laravel\actingAs;
 
@@ -224,4 +227,81 @@ it('builds detailed policy analytics, router comparison, top domains, and action
     // Ensure full enriched report exports cleanly to PDF and Excel.
     actingAs($admin)->get('/reports/export/pdf?period=daily')->assertOk();
     actingAs($admin)->get('/reports/export/excel?period=daily')->assertOk();
+});
+
+it('filters audit logs by WIB timezone boundaries, prunes old bypass/alert records, and switches ISP chart targets', function () {
+    $admin = User::factory()->admin()->create();
+
+    $r1 = Router::create([
+        'name' => 'MikroTik 236',
+        'host' => '172.31.253.236',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'isp_ping_targets' => ['8.8.8.8', '1.1.1.1'],
+        'raw_retention_days' => 30,
+        'aggregate_retention_months' => 12,
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+
+    // 01:30 WIB on 2026-12-16 is 18:30 UTC on 2026-12-15 -> must appear when filtering WIB date 2026-12-16!
+    AuditLog::create([
+        'actor_name' => 'Admin Pagi',
+        'actor_role' => 'admin',
+        'action' => 'block_device',
+        'target_type' => 'device',
+        'target_label' => 'PC-TEST',
+        'result' => 'success',
+        'created_at' => Carbon::create(2026, 12, 16, 1, 30, 0, 'Asia/Jakarta')->utc(),
+    ]);
+
+    $logs = actingAs($admin)
+        ->get('/audit-logs?from=2026-12-16&to=2026-12-16')
+        ->assertOk()
+        ->inertiaProps('logs.data');
+    expect($logs)->toHaveCount(1);
+    expect($logs[0]['actor_name'])->toBe('Admin Pagi');
+
+    // Prune also cleans expired dns_bypass_events and alert_events.
+    DnsBypassEvent::create([
+        'router_id' => $r1->id,
+        'source_ip' => '192.168.25.55',
+        'bypass_type' => DnsBypassEvent::TYPE_DOH,
+        'target_info' => '1.1.1.1:443',
+        'hit_count' => 3,
+        'first_detected_at' => now()->subDays(45),
+        'last_detected_at' => now()->subDays(45),
+    ]);
+    AlertEvent::create([
+        'router_id' => $r1->id,
+        'event_type' => 'triggered',
+        'severity' => 'warning',
+        'title' => 'Old Alert',
+        'message' => 'Expired alert',
+        'current_value' => '90%',
+        'telegram_status' => 'sent',
+        'created_at' => now()->subMonths(15),
+    ]);
+
+    $pruned = app(DataRetentionService::class)->prune($r1);
+    expect($pruned['dns_bypass_events'])->toBe(1);
+    expect($pruned['alert_events'])->toBe(1);
+
+    // ISP page switches chart cleanly when chart_router_id & chart_target are selected.
+    IspLinkCheck::create([
+        'router_id' => $r1->id,
+        'target' => '1.1.1.1',
+        'status' => 'up',
+        'latency_ms' => 11.5,
+        'packet_loss_percent' => 0,
+        'checked_at' => now(),
+    ]);
+
+    $ispProps = actingAs($admin)
+        ->get("/isp?chart_router_id={$r1->id}&chart_target=1.1.1.1")
+        ->assertOk()
+        ->inertiaProps();
+    expect($ispProps['selectedChartTarget'])->toBe('1.1.1.1');
+    expect($ispProps['chart']['latency'])->toBe([11.5]);
 });

@@ -7,6 +7,7 @@ use App\Services\ReportExporter;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response as HttpResponse;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -79,11 +80,15 @@ class AuditLogController extends Controller
         $from = trim((string) $request->query('from', ''));
         $to = trim((string) $request->query('to', ''));
 
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $fromUtc = preg_match('/^\d{4}-\d{2}-\d{2}$/', $from) ? Carbon::parse($from, $tz)->startOfDay()->utc() : null;
+        $toUtc = preg_match('/^\d{4}-\d{2}-\d{2}$/', $to) ? Carbon::parse($to, $tz)->endOfDay()->utc() : null;
+
         return AuditLog::query()
             ->when($action !== '', fn ($q) => $q->where('action', $action))
             ->when($actor !== '', fn ($q) => $q->where('actor_name', 'like', "%{$actor}%"))
             ->when(in_array($result, ['success', 'failed'], true), fn ($q) => $q->where('result', $result))
-            ->when($from !== '', fn ($q) => $q->where('created_at', '>=', $from.' 00:00:00'))
-            ->when($to !== '', fn ($q) => $q->where('created_at', '<=', $to.' 23:59:59'));
+            ->when($fromUtc !== null, fn ($q) => $q->where('created_at', '>=', $fromUtc))
+            ->when($toUtc !== null, fn ($q) => $q->where('created_at', '<=', $toUtc));
     }
 }

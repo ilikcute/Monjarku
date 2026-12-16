@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { Head, router, useForm } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import SortableTh from '@/Components/SortableTh.vue';
@@ -70,6 +70,15 @@ function deleteUser(u) {
     if (!confirm(`Hapus akun pengguna "${u.name}"?`)) return;
     router.delete(`/users/${u.id}`, { preserveScroll: true });
 }
+
+function onKeydown(e) {
+    if (e.key === 'Escape' && modalOpen.value) {
+        modalOpen.value = false;
+    }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>
@@ -171,12 +180,14 @@ function deleteUser(u) {
         <div
             v-if="modalOpen"
             class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+            role="dialog"
+            aria-modal="true"
             @click.self="modalOpen = false"
         >
             <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
                 <div class="mb-4 flex items-center justify-between">
                     <h3 class="text-base font-semibold">{{ editingUser ? 'Ubah Pengguna' : 'Tambah Pengguna Baru' }}</h3>
-                    <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" @click="modalOpen = false">
+                    <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Tutup dialog" @click="modalOpen = false">
                         <X class="h-5 w-5" />
                     </button>
                 </div>

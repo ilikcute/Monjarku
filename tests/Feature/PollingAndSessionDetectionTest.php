@@ -5,6 +5,7 @@ use App\Models\AlertRule;
 use App\Models\AuditLog;
 use App\Models\CategoryTrafficSample;
 use App\Models\Device;
+use App\Models\DeviceTrafficSample;
 use App\Models\DnsBypassEvent;
 use App\Models\DomainActivity;
 use App\Models\IspLinkCheck;
@@ -346,4 +347,105 @@ it('ignores catch-all firewall mangle counters that have no matcher so category 
     app(PollingService::class)->pollRouter($router->fresh());
 
     expect(CategoryTrafficSample::where('router_id', $router->id)->count())->toBe(0);
+});
+
+it('does not inflate device fallback bandwidth when active connections close and total counter drops', function () {
+    Queue::fake();
+
+    $router = makeRouter();
+    $device = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.128',
+        'hostname' => 'PC-DOWNLOAD',
+        'is_online' => true,
+        'last_rx_bytes' => 100_000_000,
+        'last_tx_bytes' => 10_000_000,
+    ]);
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([
+        ['ip' => '192.168.25.128', 'mac' => 'AA:BB:CC:DD:EE:99', 'hostname' => 'PC-DOWNLOAD', 'active' => true],
+    ]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    // Large connection closed: remaining active total dropped from 100MB -> 25MB.
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        ['src_ip' => '192.168.25.128', 'dst_ip' => '142.250.1.1', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 25_000_000, 'tx_bytes' => 2_000_000, 'tls_host' => null],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 12.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    expect($device->fresh()->current_rx_bps)->toBe(0);
+    expect($device->fresh()->last_rx_bytes)->toBe(25_000_000);
+    expect(DeviceTrafficSample::where('device_id', $device->id)->count())->toBe(0);
+});
+
+it('reconciles blocked and access_profile states two-way from MikroTik address-lists while preserving paused work-hours schedules', function () {
+    Queue::fake();
+
+    $router = makeRouter();
+    $addedInWinbox = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.88.61',
+        'is_online' => true,
+        'access_profile' => Device::PROFILE_NORMAL,
+    ]);
+    $removedInWinbox = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.88.62',
+        'is_online' => true,
+        'is_blocked' => true,
+        'access_profile' => Device::PROFILE_ONLY_CHAT_GOOGLE,
+        'access_profile_schedule' => Device::SCHEDULE_ALWAYS,
+        'access_profile_enforced' => true,
+    ]);
+    $pausedWorkHours = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.88.63',
+        'is_online' => true,
+        'access_profile' => Device::PROFILE_BLOCK_GAME_SOSMED,
+        'access_profile_schedule' => Device::SCHEDULE_WORK_HOURS,
+        'access_profile_enforced' => false,
+    ]);
+
+    $mock = Mockery::mock(MikroTikClient::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'netwatch-block-game-sosmed' => ['192.168.88.61'],
+        'netwatch-only-chat-google' => [],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    expect($addedInWinbox->fresh()->access_profile)->toBe(Device::PROFILE_BLOCK_GAME_SOSMED);
+    expect($addedInWinbox->fresh()->access_profile_enforced)->toBeTrue();
+
+    expect($removedInWinbox->fresh()->is_blocked)->toBeFalse();
+    expect($removedInWinbox->fresh()->access_profile)->toBe(Device::PROFILE_NORMAL);
+
+    // Paused work-hours schedule must stay preserved outside work hours.
+    expect($pausedWorkHours->fresh()->access_profile)->toBe(Device::PROFILE_BLOCK_GAME_SOSMED);
+    expect($pausedWorkHours->fresh()->access_profile_schedule)->toBe(Device::SCHEDULE_WORK_HOURS);
+    expect($pausedWorkHours->fresh()->access_profile_enforced)->toBeFalse();
 });

@@ -1,7 +1,7 @@
 <script setup>
-import { ref, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useForm } from '@inertiajs/vue3';
-import { AlertTriangle, Ban, Gauge, ShieldAlert, SlidersHorizontal, X } from 'lucide-vue-next';
+import { AlertTriangle, Ban, Clock, Gauge, ShieldAlert, SlidersHorizontal, X } from 'lucide-vue-next';
 
 const props = defineProps({
     mode: { type: String, default: null }, // 'limit' | 'block' | 'profile' | null
@@ -49,6 +49,7 @@ const blockForm = useForm({
 
 const profileForm = useForm({
     access_profile: 'normal',
+    access_profile_schedule: 'always',
     reason: '',
 });
 
@@ -62,11 +63,21 @@ watch(
             limitForm.reason = '';
             blockForm.reason = '';
             blockForm.duration_minutes = props.isAdmin ? null : Math.min(30, props.technicianMaxBlockMinutes);
-            profileForm.access_profile = props.device.access_profile || 'normal';
+            profileForm.access_profile = props.device.recommended_access_profile || props.device.access_profile || 'normal';
+            profileForm.access_profile_schedule = props.device.access_profile_schedule || 'always';
             profileForm.reason = props.device.access_profile_reason || '';
         }
     }
 );
+
+function onKeydown(e) {
+    if (e.key === 'Escape' && props.mode && props.device) {
+        emit('close');
+    }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 function submitLimit() {
     if (!props.device || !confirmed.value) return;
@@ -97,6 +108,8 @@ function submitProfile() {
     <div
         v-if="mode && device"
         class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+        role="dialog"
+        aria-modal="true"
         @click.self="emit('close')"
     >
         <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-700 dark:bg-slate-900">
@@ -134,6 +147,7 @@ function submitProfile() {
                 <button
                     type="button"
                     class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+                    aria-label="Tutup dialog"
                     @click="emit('close')"
                 >
                     <X class="h-5 w-5" />
@@ -239,6 +253,47 @@ function submitProfile() {
                         </div>
                     </label>
                     <p v-if="profileForm.errors.access_profile" class="text-xs text-rose-600">{{ profileForm.errors.access_profile }}</p>
+                </div>
+
+                <!-- Work-hours automatic schedule toggle -->
+                <div
+                    v-if="profileForm.access_profile !== 'normal'"
+                    class="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50"
+                >
+                    <div class="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        <Clock class="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Jadwal Pemberlakuan Profil</span>
+                    </div>
+                    <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <label
+                            :class="[
+                                'flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition',
+                                profileForm.access_profile_schedule === 'always'
+                                    ? 'border-indigo-500 bg-white dark:bg-slate-900'
+                                    : 'border-slate-200 dark:border-slate-700',
+                            ]"
+                        >
+                            <input v-model="profileForm.access_profile_schedule" type="radio" value="always" class="mt-0.5 text-indigo-600" />
+                            <span>
+                                <strong class="block">Selalu Aktif (24 Jam)</strong>
+                                <span class="text-[11px] text-slate-500">Pembatasan berlaku terus-menerus.</span>
+                            </span>
+                        </label>
+                        <label
+                            :class="[
+                                'flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition',
+                                profileForm.access_profile_schedule === 'work_hours'
+                                    ? 'border-indigo-500 bg-white dark:bg-slate-900'
+                                    : 'border-slate-200 dark:border-slate-700',
+                            ]"
+                        >
+                            <input v-model="profileForm.access_profile_schedule" type="radio" value="work_hours" class="mt-0.5 text-indigo-600" />
+                            <span>
+                                <strong class="block">Otomatis Jam Kerja</strong>
+                                <span class="text-[11px] text-slate-500">Aktif saat jam kerja router, longgar di luar jam kerja.</span>
+                            </span>
+                        </label>
+                    </div>
                 </div>
 
                 <div>

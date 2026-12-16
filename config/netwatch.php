@@ -16,6 +16,16 @@ return [
     'isp_down_consecutive_failures' => (int) env('NETWATCH_ISP_DOWN_FAILURES', 3),
     'polling_stalled_minutes' => (int) env('NETWATCH_POLLING_STALLED_MINUTES', 5),
 
+    // Known public DoH resolver IPs for DNS bypass detection & MikroTik setup script (FR-10)
+    'doh_server_ips' => [
+        '1.1.1.1',
+        '1.0.0.1',
+        '8.8.8.8',
+        '8.8.4.4',
+        '9.9.9.9',
+        '149.112.112.112',
+    ],
+
     // Known CDN suffixes flagged as estimate in domain activity UI (FR-09)
     'cdn_domain_suffixes' => [
         'cloudfront.net',

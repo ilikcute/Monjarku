@@ -233,4 +233,3 @@ it('filters /bandwidth page by custom start/end window and router_id', function 
     expect($props['activeRouterId'])->toBe($router->id);
     expect(collect($props['topUsers'])->pluck('ip_address')->all())->toBe(['192.168.48.215']);
 });
-

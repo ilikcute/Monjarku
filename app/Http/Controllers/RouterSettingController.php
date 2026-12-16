@@ -264,6 +264,10 @@ class RouterSettingController extends Controller
             'technician_max_block_minutes' => ['required', 'integer', 'min:5', 'max:1440'],
             'raw_retention_days' => ['required', 'integer', 'min:7', 'max:365'],
             'aggregate_retention_months' => ['required', 'integer', 'min:1', 'max:60'],
+            'work_hours_start' => ['nullable', 'regex:/^\d{2}:\d{2}$/'],
+            'work_hours_end' => ['nullable', 'regex:/^\d{2}:\d{2}$/'],
+            'work_hours_days' => ['nullable', 'array'],
+            'work_hours_days.*' => ['integer', 'min:1', 'max:7'],
         ]);
     }
 
@@ -302,6 +306,11 @@ class RouterSettingController extends Controller
             'technician_max_block_minutes' => $data['technician_max_block_minutes'],
             'raw_retention_days' => $data['raw_retention_days'],
             'aggregate_retention_months' => $data['aggregate_retention_months'],
+            'work_hours_start' => $data['work_hours_start'] ?? '08:00',
+            'work_hours_end' => $data['work_hours_end'] ?? '17:00',
+            'work_hours_days' => ! empty($data['work_hours_days'])
+                ? array_values(array_unique(array_map('intval', $data['work_hours_days'])))
+                : [1, 2, 3, 4, 5],
             'is_active' => array_key_exists('is_active', $data) ? (bool) $data['is_active'] : true,
         ];
 
@@ -332,17 +341,7 @@ class RouterSettingController extends Controller
             ]
         );
 
-        $rules = [
-            ['name' => 'Bandwidth WAN Hampir Penuh', 'metric_type' => AlertRule::METRIC_WAN_BANDWIDTH, 'threshold_value' => 85, 'duration_minutes' => 3, 'cooldown_minutes' => 15],
-            ['name' => 'Link ISP Terputus', 'metric_type' => AlertRule::METRIC_ISP_DOWN, 'threshold_value' => 3, 'duration_minutes' => 1, 'cooldown_minutes' => 15],
-            ['name' => 'Router MikroTik Tidak Terjangkau', 'metric_type' => AlertRule::METRIC_ROUTER_OFFLINE, 'threshold_value' => 1, 'duration_minutes' => 1, 'cooldown_minutes' => 15],
-            ['name' => 'User Melebihi Batas Bandwidth', 'metric_type' => AlertRule::METRIC_USER_BANDWIDTH, 'threshold_value' => 25, 'duration_minutes' => 2, 'cooldown_minutes' => 15],
-            ['name' => 'CPU Router Tinggi', 'metric_type' => AlertRule::METRIC_ROUTER_CPU, 'threshold_value' => 80, 'duration_minutes' => 2, 'cooldown_minutes' => 15],
-            ['name' => 'Deteksi Bypass DNS', 'metric_type' => AlertRule::METRIC_DNS_BYPASS, 'threshold_value' => 1, 'duration_minutes' => 1, 'cooldown_minutes' => 30],
-            ['name' => 'Polling Terhenti (> 5 Menit)', 'metric_type' => AlertRule::METRIC_POLLING_STALLED, 'threshold_value' => 5, 'duration_minutes' => 5, 'cooldown_minutes' => 15],
-        ];
-
-        foreach ($rules as $rule) {
+        foreach (AlertRule::defaultDefinitions() as $rule) {
             AlertRule::firstOrCreate(
                 ['router_id' => $router->id, 'metric_type' => $rule['metric_type']],
                 $rule + ['is_active' => true]
@@ -377,6 +376,9 @@ class RouterSettingController extends Controller
             'technician_max_block_minutes' => $router->technician_max_block_minutes,
             'raw_retention_days' => $router->raw_retention_days,
             'aggregate_retention_months' => $router->aggregate_retention_months,
+            'work_hours_start' => $router->work_hours_start ?: '08:00',
+            'work_hours_end' => $router->work_hours_end ?: '17:00',
+            'work_hours_days' => $router->workHoursDays(),
             'status' => $router->status ?? 'unknown',
             'routeros_version' => $router->routeros_version,
             'last_polled_at' => $router->last_polled_at?->timezone($tz)->format('H:i:s, d M Y'),

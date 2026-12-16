@@ -13,7 +13,19 @@ const props = defineProps({
 });
 
 const copied = ref(false);
+const copyError = ref(false);
 const creatingNew = ref(false);
+const busyAction = ref(null);
+
+const weekDays = [
+    { value: 1, label: 'Sen' },
+    { value: 2, label: 'Sel' },
+    { value: 3, label: 'Rab' },
+    { value: 4, label: 'Kam' },
+    { value: 5, label: 'Jum' },
+    { value: 6, label: 'Sab' },
+    { value: 7, label: 'Min' },
+];
 
 function makeFormDefaults(src) {
     return {
@@ -36,7 +48,22 @@ function makeFormDefaults(src) {
         technician_max_block_minutes: src.technician_max_block_minutes || 60,
         raw_retention_days: src.raw_retention_days || 30,
         aggregate_retention_months: src.aggregate_retention_months || 12,
+        work_hours_start: src.work_hours_start || '08:00',
+        work_hours_end: src.work_hours_end || '17:00',
+        work_hours_days: Array.isArray(src.work_hours_days) && src.work_hours_days.length > 0 ? [...src.work_hours_days] : [1, 2, 3, 4, 5],
     };
+}
+
+function toggleWorkDay(day) {
+    const idx = form.work_hours_days.indexOf(day);
+    if (idx >= 0) {
+        if (form.work_hours_days.length > 1) {
+            form.work_hours_days.splice(idx, 1);
+        }
+    } else {
+        form.work_hours_days.push(day);
+        form.work_hours_days.sort((a, b) => a - b);
+    }
 }
 
 const form = useForm(makeFormDefaults(props.router));
@@ -97,12 +124,36 @@ function save() {
 
 function testConnection(id) {
     const targetId = id || props.router.id;
-    inertiaRouter.post(targetId ? `/settings/router/${targetId}/test` : '/settings/router/test', {}, { preserveScroll: true });
+    const key = `test:${targetId}`;
+    if (busyAction.value) return;
+    busyAction.value = key;
+    inertiaRouter.post(
+        targetId ? `/settings/router/${targetId}/test` : '/settings/router/test',
+        {},
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                busyAction.value = null;
+            },
+        }
+    );
 }
 
 function pollNow(id) {
     const targetId = id || props.router.id;
-    inertiaRouter.post(targetId ? `/settings/router/${targetId}/poll-now` : '/settings/router/poll-now', {}, { preserveScroll: true });
+    const key = `poll:${targetId}`;
+    if (busyAction.value) return;
+    busyAction.value = key;
+    inertiaRouter.post(
+        targetId ? `/settings/router/${targetId}/poll-now` : '/settings/router/poll-now',
+        {},
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                busyAction.value = null;
+            },
+        }
+    );
 }
 
 function deleteRouter(r) {
@@ -111,9 +162,31 @@ function deleteRouter(r) {
 }
 
 async function copyScript() {
-    await navigator.clipboard.writeText(props.setupScript);
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 2000);
+    copyError.value = false;
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(props.setupScript);
+        } else {
+            // Fallback for plain HTTP LAN origins (e.g. http://192.168.x.x:8002) where navigator.clipboard is undefined.
+            const textarea = document.createElement('textarea');
+            textarea.value = props.setupScript;
+            textarea.setAttribute('readonly', '');
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(textarea);
+            if (!ok) {
+                throw new Error('execCommand copy failed');
+            }
+        }
+        copied.value = true;
+        setTimeout(() => (copied.value = false), 2000);
+    } catch {
+        copyError.value = true;
+        setTimeout(() => (copyError.value = false), 3500);
+    }
 }
 </script>
 
@@ -205,17 +278,19 @@ async function copyScript() {
                                 </button>
                                 <button
                                     type="button"
-                                    class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800"
+                                    :disabled="Boolean(busyAction)"
+                                    class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800"
                                     @click="testConnection(r.id)"
                                 >
-                                    Tes
+                                    {{ busyAction === `test:${r.id}` ? 'Menguji...' : 'Tes' }}
                                 </button>
                                 <button
                                     type="button"
-                                    class="rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300"
+                                    :disabled="Boolean(busyAction)"
+                                    class="rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300"
                                     @click="pollNow(r.id)"
                                 >
-                                    Poll
+                                    {{ busyAction === `poll:${r.id}` ? 'Polling...' : 'Poll' }}
                                 </button>
                             </div>
                             <button
@@ -299,17 +374,21 @@ async function copyScript() {
                     <div v-if="!creatingNew && router.id" class="flex flex-wrap gap-2">
                         <button
                             type="button"
-                            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                            :disabled="Boolean(busyAction)"
+                            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
                             @click="testConnection(router.id)"
                         >
-                            <Plug class="h-3.5 w-3.5" /> Tes Koneksi
+                            <Plug class="h-3.5 w-3.5" />
+                            {{ busyAction === `test:${router.id}` ? 'Menguji Koneksi...' : 'Tes Koneksi' }}
                         </button>
                         <button
                             type="button"
-                            class="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
+                            :disabled="Boolean(busyAction)"
+                            class="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
                             @click="pollNow(router.id)"
                         >
-                            <Play class="h-3.5 w-3.5" /> Jalankan Polling Sekarang
+                            <Play class="h-3.5 w-3.5" />
+                            {{ busyAction === `poll:${router.id}` ? 'Menjalankan Polling...' : 'Jalankan Polling Sekarang' }}
                         </button>
                     </div>
                     <button
@@ -437,6 +516,45 @@ async function copyScript() {
                     </div>
                 </div>
 
+                <!-- Work-hours automatic schedule window for Pola A/B -->
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-800/40">
+                    <div class="mb-2.5">
+                        <div class="text-sm font-semibold">Jadwal Jam Kerja Otomatis (Profil Akses Pola A / Pola B)</div>
+                        <p class="text-xs text-slate-500 dark:text-slate-400">
+                            Perangkat yang diatur dengan jadwal <em>Otomatis Jam Kerja</em> akan dibatasi selama rentang waktu ini dan dilonggarkan otomatis di luar jam kerja.
+                        </p>
+                    </div>
+                    <div class="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-end">
+                        <div class="md:col-span-3">
+                            <label class="mb-1 block text-xs font-medium">Jam Mulai (WIB)</label>
+                            <input v-model="form.work_hours_start" type="time" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900" required />
+                        </div>
+                        <div class="md:col-span-3">
+                            <label class="mb-1 block text-xs font-medium">Jam Selesai (WIB)</label>
+                            <input v-model="form.work_hours_end" type="time" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900" required />
+                        </div>
+                        <div class="md:col-span-6">
+                            <span class="mb-1 block text-xs font-medium">Hari Kerja Aktif</span>
+                            <div class="flex flex-wrap gap-1.5">
+                                <button
+                                    v-for="d in weekDays"
+                                    :key="d.value"
+                                    type="button"
+                                    :class="[
+                                        'rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors',
+                                        form.work_hours_days.includes(d.value)
+                                            ? 'border-indigo-600 bg-indigo-600 text-white'
+                                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300',
+                                    ]"
+                                    @click="toggleWorkDay(d.value)"
+                                >
+                                    {{ d.label }}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="flex justify-end">
                     <button
                         type="submit"
@@ -466,7 +584,7 @@ async function copyScript() {
                     >
                         <Check v-if="copied" class="h-3.5 w-3.5 text-emerald-600" />
                         <Copy v-else class="h-3.5 w-3.5" />
-                        <span>{{ copied ? 'Disalin!' : 'Salin Script' }}</span>
+                        <span>{{ copied ? 'Disalin!' : copyError ? 'Gagal salin — blok manual' : 'Salin Script' }}</span>
                     </button>
                 </div>
                 <pre class="max-h-96 overflow-auto rounded-lg bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">{{ setupScript }}</pre>

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Device;
 use App\Models\NotificationSetting;
 use App\Services\ActiveRouterResolver;
 use App\Services\ReportExporter;
@@ -41,6 +42,8 @@ class ReportController extends Controller
                 'weekly_report_enabled' => $setting?->weekly_report_enabled ?? false,
                 'weekly_report_day' => $setting?->weekly_report_day ?? 1,
             ],
+            'technicianMaxBlockMinutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
+            'accessProfileOptions' => Device::accessProfileOptions(),
         ]);
     }
 

@@ -49,14 +49,14 @@ class ReportService
         [$start, $end, $label] = $this->resolveRange($period, $from, $to);
 
         $categoryMeta = ServiceCategory::all()->keyBy('id');
-        $traffic = $this->buildTrafficAndHourlyPattern($routerIds, $wanInterfaces, $interval, $start, $end);
+        $traffic = $this->buildTrafficAndHourlyPattern($routers, $interval, $start, $end);
         $categories = $this->buildCategoryBreakdown($routerIds, $categoryMeta, $start, $end);
         $ispStats = $this->buildIspStats($routerIds, $start, $end);
         $incidentSummary = $this->buildIncidents($routerIds, $start, $end);
         $workHours = $this->buildWorkHoursAnalysis($routerIds, $categoryMeta, $traffic['hourly_pattern'], $start, $end);
         $topDomains = $this->buildTopDomains($routerIds, $categoryMeta, $start, $end);
         $deviceAnalytics = $this->buildDeviceAnalytics($routerIds, $isMulti, $categoryMeta, $start, $end);
-        $routerComparison = $this->buildRouterComparison($routers, $categoryMeta, $interval, $start, $end);
+        $routerComparison = $this->buildRouterComparison($routers, $categoryMeta, $traffic['by_router'], $start, $end);
 
         $capacitySummary = $this->evaluateCapacity($traffic['peak_rx_bps'], $traffic['p95_rx_bps'], $totalCapacityMbps);
         $productivitySummary = $this->evaluateProductivity($categories);
@@ -78,6 +78,8 @@ class ReportService
             $totalCapacityMbps,
         );
 
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+
         return [
             'router' => [
                 'id' => $isMulti ? null : $primary?->id,
@@ -88,9 +90,9 @@ class ReportService
             ],
             'period' => $period,
             'period_label' => $label,
-            'from' => $start->toDateString(),
-            'to' => $end->toDateString(),
-            'generated_at' => now()->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('d/m/Y H:i').' WIB',
+            'from' => $start->copy()->timezone($tz)->toDateString(),
+            'to' => $end->copy()->timezone($tz)->toDateString(),
+            'generated_at' => now()->timezone($tz)->format('d/m/Y H:i').' WIB',
             'summary' => $summary,
             'work_hours_analysis' => $workHours,
             'policy_recommendations' => $policyRecommendations,
@@ -133,26 +135,48 @@ class ReportService
      * @param  array<int, string>  $wanInterfaces
      * @return array{total_download_bytes: int, total_upload_bytes: int, peak_rx_bps: int, avg_rx_bps: int, p95_rx_bps: int, busiest_hour: ?string, hourly_pattern: array<int, array<string, mixed>>}
      */
+    /**
+     * Single-pass WAN traffic & hourly pattern aggregation returning both overall and per-router totals.
+     *
+     * @param  Collection<int, Router>  $routers
+     * @return array<string, mixed>
+     */
     private function buildTrafficAndHourlyPattern(
-        array $routerIds,
-        array $wanInterfaces,
-        int $interval,
+        Collection $routers,
+        int $defaultInterval,
         Carbon $start,
         Carbon $end,
     ): array {
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $routerIds = $routers->pluck('id')->all();
+        $wanInterfaces = $routers->flatMap(fn (Router $r) => $r->wanInterfaces())->unique()->values()->all();
+
+        $wanMap = [];
+        $intervalMap = [];
+        $byRouter = [];
+        foreach ($routers as $router) {
+            $wanMap[$router->id] = array_fill_keys($router->wanInterfaces(), true);
+            $intervalMap[$router->id] = max(1, (int) ($router->polling_interval_seconds ?: $defaultInterval));
+            $byRouter[$router->id] = [
+                'total_download_bytes' => 0,
+                'total_upload_bytes' => 0,
+                'peak_rx_bps' => 0,
+            ];
+        }
 
         $aggregates = TrafficAggregate::query()
+            ->select(['router_id', 'interface_name', 'bucket_start', 'avg_rx_bps', 'avg_tx_bps', 'max_rx_bps', 'total_rx_bytes', 'total_tx_bytes'])
             ->whereIn('router_id', $routerIds)
             ->whereIn('interface_name', $wanInterfaces)
             ->where('granularity', 'hourly')
             ->whereBetween('bucket_start', [$start, $end])
             ->orderBy('bucket_start')
+            ->toBase()
             ->get();
 
-        $totalDownloadBytes = (int) $aggregates->sum('total_rx_bytes');
-        $totalUploadBytes = (int) $aggregates->sum('total_tx_bytes');
-        $peakRxBps = (int) ($aggregates->max('max_rx_bps') ?? 0);
+        $totalDownloadBytes = 0;
+        $totalUploadBytes = 0;
+        $peakRxBps = 0;
 
         $hourlyTotals = [];
         for ($h = 0; $h < 24; $h++) {
@@ -165,12 +189,30 @@ class ReportService
             $byBucketRx = [];
             $byBucketTx = [];
             $peakByBucket = [];
+            $routerBucketPeak = [];
             foreach ($aggregates as $agg) {
-                $ts = $agg->bucket_start->timezone($tz);
+                $rid = (int) $agg->router_id;
+                if (! isset($wanMap[$rid][(string) $agg->interface_name])) {
+                    continue;
+                }
+
+                $rxBytes = (int) $agg->total_rx_bytes;
+                $txBytes = (int) $agg->total_tx_bytes;
+                $avgRx = (int) $agg->avg_rx_bps;
+                $avgTx = (int) $agg->avg_tx_bps;
+                $maxRx = (int) $agg->max_rx_bps;
+
+                $totalDownloadBytes += $rxBytes;
+                $totalUploadBytes += $txBytes;
+                $byRouter[$rid]['total_download_bytes'] += $rxBytes;
+                $byRouter[$rid]['total_upload_bytes'] += $txBytes;
+
+                $ts = Carbon::parse((string) $agg->bucket_start, config('app.timezone', 'UTC'))->timezone($tz);
                 $bucketKey = $ts->format('Y-m-d H:00');
-                $byBucketRx[$bucketKey] = ($byBucketRx[$bucketKey] ?? 0) + (int) $agg->avg_rx_bps;
-                $byBucketTx[$bucketKey] = ($byBucketTx[$bucketKey] ?? 0) + (int) $agg->avg_tx_bps;
-                $peakByBucket[$bucketKey] = ($peakByBucket[$bucketKey] ?? 0) + (int) $agg->max_rx_bps;
+                $byBucketRx[$bucketKey] = ($byBucketRx[$bucketKey] ?? 0) + $avgRx;
+                $byBucketTx[$bucketKey] = ($byBucketTx[$bucketKey] ?? 0) + $avgTx;
+                $peakByBucket[$bucketKey] = ($peakByBucket[$bucketKey] ?? 0) + $maxRx;
+                $routerBucketPeak[$rid][$bucketKey] = ($routerBucketPeak[$rid][$bucketKey] ?? 0) + $maxRx;
             }
             foreach ($byBucketRx as $bucketKey => $sumRx) {
                 $h = (int) substr($bucketKey, 11, 2);
@@ -180,12 +222,15 @@ class ReportService
             }
             $rxRateSamples = array_values($byBucketRx);
             if ($peakByBucket !== []) {
-                $peakRxBps = max($peakRxBps, (int) max($peakByBucket));
+                $peakRxBps = (int) max($peakByBucket);
+            }
+            foreach ($routerBucketPeak as $rid => $peaks) {
+                $byRouter[$rid]['peak_rx_bps'] = $peaks !== [] ? (int) max($peaks) : 0;
             }
         } else {
             // Fallback to raw traffic metrics when hourly aggregation hasn't run yet for today.
             $raw = TrafficMetric::query()
-                ->select(['recorded_at', 'rx_bps', 'tx_bps'])
+                ->select(['router_id', 'interface_name', 'recorded_at', 'rx_bps', 'tx_bps'])
                 ->whereIn('router_id', $routerIds)
                 ->whereIn('interface_name', $wanInterfaces)
                 ->whereBetween('recorded_at', [$start, $end])
@@ -194,15 +239,29 @@ class ReportService
 
             $byMinuteRx = [];
             $byMinuteTx = [];
+            $routerMinuteRx = [];
             foreach ($raw as $metric) {
+                $rid = (int) $metric->router_id;
+                if (! isset($wanMap[$rid][(string) $metric->interface_name])) {
+                    continue;
+                }
+
                 $rx = (int) $metric->rx_bps;
                 $tx = (int) $metric->tx_bps;
-                $totalDownloadBytes += (int) round(($rx / 8) * $interval);
-                $totalUploadBytes += (int) round(($tx / 8) * $interval);
+                $rInterval = $intervalMap[$rid] ?? $defaultInterval;
+                $dlBytes = (int) round(($rx / 8) * $rInterval);
+                $ulBytes = (int) round(($tx / 8) * $rInterval);
+
+                $totalDownloadBytes += $dlBytes;
+                $totalUploadBytes += $ulBytes;
+                $byRouter[$rid]['total_download_bytes'] += $dlBytes;
+                $byRouter[$rid]['total_upload_bytes'] += $ulBytes;
+
                 $ts = Carbon::parse((string) $metric->recorded_at, config('app.timezone', 'UTC'))->timezone($tz);
                 $minKey = $ts->format('Y-m-d H:i');
                 $byMinuteRx[$minKey] = ($byMinuteRx[$minKey] ?? 0) + $rx;
                 $byMinuteTx[$minKey] = ($byMinuteTx[$minKey] ?? 0) + $tx;
+                $routerMinuteRx[$rid][$minKey] = ($routerMinuteRx[$rid][$minKey] ?? 0) + $rx;
             }
             foreach ($byMinuteRx as $minKey => $sumRx) {
                 $h = (int) substr($minKey, 11, 2);
@@ -212,7 +271,10 @@ class ReportService
             }
             if ($byMinuteRx !== []) {
                 $rxRateSamples = array_values($byMinuteRx);
-                $peakRxBps = max($peakRxBps, (int) max($rxRateSamples));
+                $peakRxBps = (int) max($rxRateSamples);
+            }
+            foreach ($routerMinuteRx as $rid => $peaks) {
+                $byRouter[$rid]['peak_rx_bps'] = $peaks !== [] ? (int) max($peaks) : 0;
             }
         }
 
@@ -252,6 +314,7 @@ class ReportService
             'p95_rx_bps' => $p95RxBps,
             'busiest_hour' => $busiestHour,
             'hourly_pattern' => $hourlyPattern,
+            'by_router' => $byRouter,
         ];
     }
 
@@ -646,6 +709,10 @@ class ReportService
                 'is_blocked' => $device->is_blocked,
                 'access_profile' => $device->access_profile ?: Device::PROFILE_NORMAL,
                 'access_profile_label' => $device->accessProfileLabel(),
+                'access_profile_reason' => $device->access_profile_reason,
+                'access_profile_schedule' => $device->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                'access_profile_enforced' => (bool) $device->access_profile_enforced,
+                'bandwidth_limit_up' => $device->bandwidth_limit_up,
                 'bandwidth_limit_down' => $device->bandwidth_limit_down,
                 'total_bytes' => $totalBytes,
                 'total_formatted' => $this->calculator->formatBytes($totalBytes),
@@ -679,12 +746,13 @@ class ReportService
      *
      * @param  Collection<int, Router>  $routers
      * @param  Collection<int, ServiceCategory>  $categoryMeta
+     * @param  array<int, array{total_download_bytes: int, total_upload_bytes: int, peak_rx_bps: int}>  $trafficByRouter
      * @return array<int, array<string, mixed>>
      */
     private function buildRouterComparison(
         Collection $routers,
         Collection $categoryMeta,
-        int $interval,
+        array $trafficByRouter,
         Carbon $start,
         Carbon $end,
     ): array {
@@ -760,9 +828,11 @@ class ReportService
 
         $result = [];
         foreach ($routers as $router) {
-            $wanIfaces = $router->wanInterfaces();
-            $rInterval = max(1, (int) ($router->polling_interval_seconds ?: $interval));
-            $rTraffic = $this->buildTrafficAndHourlyPattern([$router->id], $wanIfaces, $rInterval, $start, $end);
+            $rTraffic = $trafficByRouter[$router->id] ?? [
+                'total_download_bytes' => 0,
+                'total_upload_bytes' => 0,
+                'peak_rx_bps' => 0,
+            ];
             $rTotalBytes = $rTraffic['total_download_bytes'] + $rTraffic['total_upload_bytes'];
             $capBps = max(1, (int) $router->wan_capacity_mbps) * 1_000_000;
             $peakUtil = round(($rTraffic['peak_rx_bps'] / $capBps) * 100, 1);
@@ -1137,14 +1207,24 @@ class ReportService
      */
     private function resolveRange(string $period, ?string $from, ?string $to): array
     {
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+
         return match ($period) {
-            'weekly' => [now()->subDays(7)->startOfDay(), now()->endOfDay(), 'Mingguan (7 Hari Terakhir)'],
+            'weekly' => [
+                now()->timezone($tz)->subDays(6)->startOfDay()->utc(),
+                now()->timezone($tz)->endOfDay()->utc(),
+                'Mingguan (7 Hari Terakhir)',
+            ],
             'custom' => [
-                $from ? Carbon::parse($from)->startOfDay() : now()->subDays(1)->startOfDay(),
-                $to ? Carbon::parse($to)->endOfDay() : now()->endOfDay(),
+                $from ? Carbon::parse($from, $tz)->startOfDay()->utc() : now()->subHours(24)->utc(),
+                $to ? Carbon::parse($to, $tz)->endOfDay()->utc() : now()->timezone($tz)->endOfDay()->utc(),
                 'Rentang Kustom',
             ],
-            default => [now()->subDay()->startOfDay(), now()->endOfDay(), 'Harian (24 Jam Terakhir)'],
+            default => [
+                now()->subHours(24)->utc(),
+                now()->timezone($tz)->endOfDay()->utc(),
+                'Harian (24 Jam Terakhir)',
+            ],
         };
     }
 }

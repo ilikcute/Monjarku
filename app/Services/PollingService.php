@@ -12,6 +12,7 @@ use App\Models\IspLinkCheck;
 use App\Models\Router;
 use App\Models\ServiceCategory;
 use App\Models\TrafficMetric;
+use App\Services\MikroTik\RouterOsV6Client;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -50,6 +51,7 @@ class PollingService
             $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
             $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
             $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
+            $addressLists = $this->safeFetchAddressLists($router);
 
             $router->update([
                 'status' => 'online',
@@ -64,6 +66,9 @@ class PollingService
 
             $this->recordInterfaceMetrics($router, $interfaces, $now);
             $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues, $connections, $now);
+            if ($addressLists !== null) {
+                $this->syncAddressListStates($router, $addressLists, $devicesByIp);
+            }
             $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
             $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues, $devicesByIp, $now);
             // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
@@ -275,8 +280,9 @@ class PollingService
 
         foreach ($totalsByIp as $ip => $totals) {
             $device = $devicesByIp[$ip];
-            $rxDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_rx_bytes ?? 0), $totals['rx']) ?? $totals['rx'];
-            $txDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_tx_bytes ?? 0), $totals['tx']) ?? $totals['tx'];
+            // When active connections close, the summed counter drops; treat negative deltas as 0 to avoid 3x-10x phantom inflation.
+            $rxDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_rx_bytes ?? 0), $totals['rx']) ?? 0;
+            $txDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_tx_bytes ?? 0), $totals['tx']) ?? 0;
             $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
             $txBps = $this->calculator->calculateBps($txDelta, $interval);
 
@@ -583,7 +589,7 @@ class PollingService
         array $devicesByIp,
         Carbon $now,
     ): void {
-        $knownDohIps = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112'];
+        $knownDohIps = config('netwatch.doh_server_ips', ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112']);
 
         foreach ($connections as $conn) {
             // Skip router's own upstream DNS queries and non-LAN source IPs.
@@ -681,6 +687,88 @@ class PollingService
             Log::warning("NetWatch polling sub-collector [{$label}] gagal untuk router {$router->name}: {$e->getMessage()}");
 
             return [];
+        }
+    }
+
+    /**
+     * Returns null on error so two-way sync never clears DB state when RouterOS read fails.
+     *
+     * @return array<string, array<int, string>>|null
+     */
+    private function safeFetchAddressLists(Router $router): ?array
+    {
+        $lists = array_merge(
+            [RouterOsV6Client::BLOCK_LIST_NAME],
+            array_values(RouterOsV6Client::PROFILE_LISTS),
+        );
+
+        try {
+            return $this->client->fetchAddressListIps($router, $lists);
+        } catch (Throwable $e) {
+            Log::warning("NetWatch polling sub-collector [address_lists] gagal untuk router {$router->name}: {$e->getMessage()}");
+
+            return null;
+        }
+    }
+
+    /**
+     * Reconcile DB blocked & access_profile flags with live MikroTik firewall address-lists (two-way sync).
+     *
+     * @param  array<string, array<int, string>>  $addressLists
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function syncAddressListStates(Router $router, array $addressLists, array $devicesByIp): void
+    {
+        $blockedSet = array_fill_keys($addressLists[RouterOsV6Client::BLOCK_LIST_NAME] ?? [], true);
+        $polaASet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_BLOCK_GAME_SOSMED]] ?? [], true);
+        $polaBSet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_ONLY_CHAT_GOOGLE]] ?? [], true);
+
+        $devices = Device::query()->where('router_id', $router->id)->get();
+
+        foreach ($devices as $device) {
+            $ip = $device->ip_address;
+            $updates = [];
+
+            $liveBlocked = isset($blockedSet[$ip]);
+            if ($liveBlocked !== (bool) $device->is_blocked) {
+                $updates['is_blocked'] = $liveBlocked;
+                if ($liveBlocked) {
+                    $updates['block_reason'] = $device->block_reason ?: 'Sinkron dari address-list MikroTik';
+                } else {
+                    $updates['blocked_until'] = null;
+                    $updates['block_reason'] = null;
+                }
+            }
+
+            $liveProfile = isset($polaBSet[$ip])
+                ? Device::PROFILE_ONLY_CHAT_GOOGLE
+                : (isset($polaASet[$ip]) ? Device::PROFILE_BLOCK_GAME_SOSMED : Device::PROFILE_NORMAL);
+
+            if ($liveProfile !== Device::PROFILE_NORMAL) {
+                if ($device->access_profile !== $liveProfile || ! $device->access_profile_enforced) {
+                    $updates['access_profile'] = $liveProfile;
+                    $updates['access_profile_enforced'] = true;
+                    if ($device->access_profile !== $liveProfile && blank($device->access_profile_reason)) {
+                        $updates['access_profile_reason'] = 'Sinkron dari address-list MikroTik';
+                    }
+                }
+            } elseif (
+                $device->access_profile !== Device::PROFILE_NORMAL
+                && ($device->access_profile_schedule !== Device::SCHEDULE_WORK_HOURS || $device->access_profile_enforced)
+            ) {
+                // Keep scheduled work-hours profiles intact while intentionally relaxed outside work hours.
+                $updates['access_profile'] = Device::PROFILE_NORMAL;
+                $updates['access_profile_schedule'] = Device::SCHEDULE_ALWAYS;
+                $updates['access_profile_enforced'] = false;
+                $updates['access_profile_reason'] = null;
+            }
+
+            if ($updates !== []) {
+                $device->update($updates);
+                if (isset($devicesByIp[$ip])) {
+                    $devicesByIp[$ip]->fill($updates);
+                }
+            }
         }
     }
 

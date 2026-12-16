@@ -85,6 +85,8 @@ class DeviceController extends Controller
                 'access_profile' => $d->access_profile ?: Device::PROFILE_NORMAL,
                 'access_profile_label' => $d->accessProfileLabel(),
                 'access_profile_reason' => $d->access_profile_reason,
+                'access_profile_schedule' => $d->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                'access_profile_enforced' => (bool) $d->access_profile_enforced,
                 'bandwidth_limit_up' => $d->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d->bandwidth_limit_down,
                 'dns_bypass_suspected' => $d->dns_bypass_suspected,
@@ -228,6 +230,7 @@ class DeviceController extends Controller
                     Device::PROFILE_ONLY_CHAT_GOOGLE,
                 ]),
             ],
+            'access_profile_schedule' => ['nullable', 'string', 'in:'.Device::SCHEDULE_ALWAYS.','.Device::SCHEDULE_WORK_HOURS],
             'reason' => ['nullable', 'string', 'max:200'],
         ]);
 
@@ -236,10 +239,15 @@ class DeviceController extends Controller
                 $request->user(),
                 $device,
                 $data['access_profile'],
-                $data['reason'] ?? null
+                $data['reason'] ?? null,
+                $data['access_profile_schedule'] ?? Device::SCHEDULE_ALWAYS,
             );
 
-            return back()->with('success', "Profil akses {$updated->displayName()} diubah ke {$updated->accessProfileLabel()}.");
+            $schedSuffix = $updated->access_profile !== Device::PROFILE_NORMAL && $updated->access_profile_schedule === Device::SCHEDULE_WORK_HOURS
+                ? ($updated->access_profile_enforced ? ' (Jadwal jam kerja: aktif)' : ' (Jadwal jam kerja: otomatis aktif di jam kerja)')
+                : '';
+
+            return back()->with('success', "Profil akses {$updated->displayName()} diubah ke {$updated->accessProfileLabel()}{$schedSuffix}.");
         } catch (DomainException $e) {
             return back()->with('error', $e->getMessage());
         }

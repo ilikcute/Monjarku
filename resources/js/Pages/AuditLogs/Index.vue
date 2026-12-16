@@ -79,10 +79,12 @@ const exportQuery = computed(() => {
                     v-model="actor"
                     type="text"
                     placeholder="Cari nama aktor..."
-                    class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-3"
+                    aria-label="Cari nama aktor"
+                    class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-2"
                 />
                 <select
                     v-model="action"
+                    aria-label="Filter aksi"
                     class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-2"
                 >
                     <option value="">Semua Aksi</option>
@@ -90,6 +92,7 @@ const exportQuery = computed(() => {
                 </select>
                 <select
                     v-model="result"
+                    aria-label="Filter hasil"
                     class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-2"
                 >
                     <option value="">Semua Hasil</option>
@@ -99,9 +102,18 @@ const exportQuery = computed(() => {
                 <input
                     v-model="from"
                     type="date"
+                    aria-label="Tanggal mulai"
+                    title="Dari tanggal (WIB)"
                     class="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-2"
                 />
-                <div class="flex gap-2 md:col-span-3">
+                <input
+                    v-model="to"
+                    type="date"
+                    aria-label="Tanggal akhir"
+                    title="Sampai tanggal (WIB)"
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 md:col-span-2"
+                />
+                <div class="flex gap-2 md:col-span-2">
                     <button type="submit" class="flex-1 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700">
                         Filter
                     </button>

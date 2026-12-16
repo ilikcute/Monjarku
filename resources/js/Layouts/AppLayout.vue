@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
 import { useUiStore } from '@/stores/ui';
 import {
@@ -30,6 +30,10 @@ const user = computed(() => page.props.auth?.user);
 const isAdmin = computed(() => Boolean(user.value?.is_admin));
 const routerContext = computed(() => page.props.routerContext);
 const flash = computed(() => page.props.flash || {});
+const dismissedFlash = ref(false);
+watch(flash, () => {
+    dismissedFlash.value = false;
+});
 const currentPath = computed(() => page.url.split('?')[0]);
 
 function switchRouter(e) {
@@ -262,24 +266,33 @@ function logout() {
             </header>
 
             <!-- Flash Notifications -->
-            <div v-if="flash.success || flash.error || flash.warning" class="px-4 pt-4 sm:px-6">
+            <div v-if="!dismissedFlash && (flash.success || flash.error || flash.warning)" class="space-y-2 px-4 pt-4 sm:px-6">
                 <div
                     v-if="flash.success"
-                    class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
+                    class="flex items-start justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
                 >
-                    {{ flash.success }}
+                    <span>{{ flash.success }}</span>
+                    <button type="button" class="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100" aria-label="Tutup notifikasi" @click="dismissedFlash = true">
+                        <X class="h-4 w-4" />
+                    </button>
                 </div>
                 <div
                     v-if="flash.error"
-                    class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200"
+                    class="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200"
                 >
-                    {{ flash.error }}
+                    <span>{{ flash.error }}</span>
+                    <button type="button" class="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100" aria-label="Tutup notifikasi" @click="dismissedFlash = true">
+                        <X class="h-4 w-4" />
+                    </button>
                 </div>
                 <div
                     v-if="flash.warning"
-                    class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                    class="flex items-start justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
                 >
-                    {{ flash.warning }}
+                    <span>{{ flash.warning }}</span>
+                    <button type="button" class="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100" aria-label="Tutup notifikasi" @click="dismissedFlash = true">
+                        <X class="h-4 w-4" />
+                    </button>
                 </div>
             </div>
 

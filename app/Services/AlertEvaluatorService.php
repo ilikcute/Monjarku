@@ -147,12 +147,18 @@ class AlertEvaluatorService
             ];
         }
 
-        $avgPeakBps = (int) round($samples->avg(fn (TrafficMetric $m) => max($m->rx_bps, $m->tx_bps)));
+        // Sum multi-WAN interfaces per minute bucket before measuring utilization against combined WAN capacity.
+        $buckets = $samples
+            ->groupBy(fn (TrafficMetric $m) => $m->recorded_at->format('Y-m-d H:i'))
+            ->map(fn ($group) => max((int) $group->sum('rx_bps'), (int) $group->sum('tx_bps')))
+            ->values();
+
+        $avgPeakBps = (int) round($buckets->avg());
         $percent = round(($avgPeakBps / $capacityBps) * 100, 1);
 
-        // Require all samples in the duration window to stay above threshold when duration > 1 min.
-        $allAbove = $samples->every(
-            fn (TrafficMetric $m) => ((max($m->rx_bps, $m->tx_bps) / $capacityBps) * 100) >= $threshold
+        // Require all minute buckets in the duration window to stay above threshold when duration > 1 min.
+        $allAbove = $buckets->every(
+            fn (int $bps) => (($bps / $capacityBps) * 100) >= $threshold
         );
         $triggered = $percent >= $threshold && ($rule->duration_minutes <= 1 || $allAbove);
 

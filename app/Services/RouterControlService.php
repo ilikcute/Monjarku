@@ -267,6 +267,7 @@ class RouterControlService
         Device $device,
         string $profile,
         ?string $reason = null,
+        string $schedule = Device::SCHEDULE_ALWAYS,
     ): Device {
         if (! $actor->isAdmin()) {
             throw new DomainException('Hanya Administrator yang diizinkan mengatur profil akses perangkat.');
@@ -286,13 +287,24 @@ class RouterControlService
         }
 
         $router = $device->router;
+        $cleanSchedule = ($profile !== Device::PROFILE_NORMAL && $schedule === Device::SCHEDULE_WORK_HOURS)
+            ? Device::SCHEDULE_WORK_HOURS
+            : Device::SCHEDULE_ALWAYS;
+        $shouldEnforceNow = $profile !== Device::PROFILE_NORMAL
+            && ($cleanSchedule === Device::SCHEDULE_ALWAYS || $router->isWithinWorkHours());
+        $routerProfile = $shouldEnforceNow ? $profile : Device::PROFILE_NORMAL;
+
         $cleanReason = $profile === Device::PROFILE_NORMAL ? null : (trim((string) $reason) ?: null);
         $before = [
             'access_profile' => $device->access_profile ?: Device::PROFILE_NORMAL,
+            'access_profile_schedule' => $device->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+            'access_profile_enforced' => (bool) $device->access_profile_enforced,
             'access_profile_reason' => $device->access_profile_reason,
         ];
         $after = [
             'access_profile' => $profile,
+            'access_profile_schedule' => $cleanSchedule,
+            'access_profile_enforced' => $shouldEnforceNow,
             'access_profile_reason' => $cleanReason,
         ];
 
@@ -301,12 +313,18 @@ class RouterControlService
                 ? "NetWatch ({$actor->name}): {$cleanReason}"
                 : "NetWatch ({$actor->name}): {$profile}";
 
-            $this->client->setAccessProfileAddress($router, $device->ip_address, $profile, $comment);
+            $this->client->setAccessProfileAddress($router, $device->ip_address, $routerProfile, $comment);
 
             $device->update([
                 'access_profile' => $profile,
+                'access_profile_schedule' => $cleanSchedule,
+                'access_profile_enforced' => $shouldEnforceNow,
                 'access_profile_reason' => $cleanReason,
             ]);
+
+            $scheduleNote = $cleanSchedule === Device::SCHEDULE_WORK_HOURS
+                ? ($shouldEnforceNow ? ' (Jadwal jam kerja: aktif sekarang)' : ' (Jadwal jam kerja: menunggu jam kerja)')
+                : '';
 
             $this->audit->record(
                 actor: $actor,
@@ -316,7 +334,7 @@ class RouterControlService
                 beforeState: $before,
                 afterState: $after,
                 result: 'success',
-                notes: $cleanReason ?? "Profil akses diubah menjadi {$device->accessProfileLabel()}.",
+                notes: ($cleanReason ?? "Profil akses diubah menjadi {$device->accessProfileLabel()}.").$scheduleNote,
             );
 
             return $device->fresh();
@@ -334,5 +352,52 @@ class RouterControlService
 
             throw new DomainException('Gagal menerapkan profil akses ke MikroTik: '.$e->getMessage(), previous: $e);
         }
+    }
+
+    /**
+     * Automatically enforce or relax work-hours access profiles according to router schedule.
+     */
+    public function syncScheduledAccessProfiles(Router $router): int
+    {
+        if (! $router->hasWriteCredentials()) {
+            return 0;
+        }
+
+        $withinWorkHours = $router->isWithinWorkHours();
+        $devices = Device::query()
+            ->where('router_id', $router->id)
+            ->where('is_protected', false)
+            ->where('access_profile', '!=', Device::PROFILE_NORMAL)
+            ->where('access_profile_schedule', Device::SCHEDULE_WORK_HOURS)
+            ->where('access_profile_enforced', '!=', $withinWorkHours)
+            ->get();
+
+        $toggled = 0;
+        foreach ($devices as $device) {
+            $targetProfile = $withinWorkHours ? $device->access_profile : Device::PROFILE_NORMAL;
+            $comment = $withinWorkHours
+                ? "NetWatch Auto Jam Kerja: {$device->access_profile}"
+                : 'NetWatch Auto Di Luar Jam Kerja';
+
+            try {
+                $this->client->setAccessProfileAddress($router, $device->ip_address, $targetProfile, $comment);
+                $device->update(['access_profile_enforced' => $withinWorkHours]);
+
+                $this->audit->record(
+                    actor: null,
+                    action: 'sync_scheduled_access_profile',
+                    targetType: 'device',
+                    targetLabel: "{$device->displayName()} [{$device->ip_address}]",
+                    beforeState: ['access_profile_enforced' => ! $withinWorkHours],
+                    afterState: ['access_profile' => $device->access_profile, 'access_profile_enforced' => $withinWorkHours],
+                    notes: $withinWorkHours ? 'Profil akses diaktifkan otomatis sesuai jadwal jam kerja.' : 'Profil akses dilonggarkan otomatis di luar jam kerja.',
+                );
+                $toggled++;
+            } catch (Throwable) {
+                // Retry automatically on next polling cycle if router is temporarily unreachable.
+            }
+        }
+
+        return $toggled;
     }
 }

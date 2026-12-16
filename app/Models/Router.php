@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Carbon;
 
 class Router extends Model
 {
@@ -27,6 +28,9 @@ class Router extends Model
         'technician_max_block_minutes',
         'raw_retention_days',
         'aggregate_retention_months',
+        'work_hours_start',
+        'work_hours_end',
+        'work_hours_days',
         'status',
         'cpu_load',
         'memory_used_mb',
@@ -63,6 +67,7 @@ class Router extends Model
             'technician_max_block_minutes' => 'integer',
             'raw_retention_days' => 'integer',
             'aggregate_retention_months' => 'integer',
+            'work_hours_days' => 'array',
             'cpu_load' => 'integer',
             'memory_used_mb' => 'integer',
             'memory_total_mb' => 'integer',
@@ -144,5 +149,40 @@ class Router extends Model
     public function primaryWanInterface(): string
     {
         return $this->wanInterfaces()[0];
+    }
+
+    /**
+     * ISO day numbers (1=Mon .. 7=Sun) when work-hours access profiles are enforced.
+     *
+     * @return array<int, int>
+     */
+    public function workHoursDays(): array
+    {
+        $days = array_values(array_unique(array_filter(
+            array_map('intval', is_array($this->work_hours_days) ? $this->work_hours_days : []),
+            fn (int $d) => $d >= 1 && $d <= 7
+        )));
+
+        return $days !== [] ? $days : [1, 2, 3, 4, 5];
+    }
+
+    public function isWithinWorkHours(?Carbon $at = null): bool
+    {
+        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $local = ($at ? $at->copy() : now())->timezone($tz);
+
+        if (! in_array((int) $local->dayOfWeekIso, $this->workHoursDays(), true)) {
+            return false;
+        }
+
+        $start = preg_match('/^\d{2}:\d{2}$/', (string) $this->work_hours_start) ? $this->work_hours_start : '08:00';
+        $end = preg_match('/^\d{2}:\d{2}$/', (string) $this->work_hours_end) ? $this->work_hours_end : '17:00';
+        $current = $local->format('H:i');
+
+        if ($start <= $end) {
+            return $current >= $start && $current < $end;
+        }
+
+        return $current >= $start || $current < $end;
     }
 }

@@ -94,6 +94,11 @@ class TrafficWindowService
                 'is_online' => $d?->is_online ?? false,
                 'is_protected' => $d?->is_protected ?? false,
                 'is_blocked' => $d?->is_blocked ?? false,
+                'access_profile' => $d?->access_profile ?: Device::PROFILE_NORMAL,
+                'access_profile_label' => $d ? $d->accessProfileLabel() : 'Normal',
+                'access_profile_reason' => $d?->access_profile_reason,
+                'access_profile_schedule' => $d?->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                'access_profile_enforced' => (bool) ($d?->access_profile_enforced ?? false),
                 'bandwidth_limit_up' => $d?->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d?->bandwidth_limit_down,
                 'download_value' => $rx,
@@ -133,8 +138,9 @@ class TrafficWindowService
             ->whereNotNull('device_id')
             ->where('recorded_at', '>=', $start);
 
+        // Aggregate in SQL by (category, device, domain) so 30-day ranges don't hydrate every raw session into PHP RAM.
         $domainQuery = DomainActivity::query()
-            ->select(['service_category_id', 'device_id', 'domain', 'rx_bytes', 'tx_bytes', 'last_seen_at'])
+            ->selectRaw('service_category_id, device_id, domain, SUM(rx_bytes) as rx_bytes, SUM(tx_bytes) as tx_bytes, MAX(last_seen_at) as last_seen_at')
             ->whereIn('router_id', $routerIds)
             ->whereNotNull('service_category_id')
             ->where('last_seen_at', '>=', $start);
@@ -156,7 +162,9 @@ class TrafficWindowService
             ->get();
 
         $domainRows = $domainQuery
-            ->orderByDesc('last_seen_at')
+            ->groupBy('service_category_id', 'device_id', 'domain')
+            ->orderByRaw('MAX(last_seen_at) DESC')
+            ->toBase()
             ->get();
 
         $domainsByCatDev = [];
@@ -166,20 +174,18 @@ class TrafficWindowService
             if (! isset($domainsByCatDev[$key])) {
                 $domainsByCatDev[$key] = [];
             }
-            if (! in_array($act->domain, $domainsByCatDev[$key], true)) {
-                $domainsByCatDev[$key][] = $act->domain;
-            }
+            $domainsByCatDev[$key][] = (string) $act->domain;
             if (! isset($activityTotalsByCatDev[$key])) {
                 $activityTotalsByCatDev[$key] = [
-                    'service_category_id' => $act->service_category_id,
-                    'device_id' => $act->device_id,
+                    'service_category_id' => (int) $act->service_category_id,
+                    'device_id' => (int) $act->device_id,
                     'rx_bytes' => 0,
                     'tx_bytes' => 0,
-                    'last_seen_at' => $act->last_seen_at,
+                    'last_seen_at' => $act->last_seen_at ? Carbon::parse((string) $act->last_seen_at) : null,
                 ];
             }
-            $activityTotalsByCatDev[$key]['rx_bytes'] += $act->rx_bytes;
-            $activityTotalsByCatDev[$key]['tx_bytes'] += $act->tx_bytes;
+            $activityTotalsByCatDev[$key]['rx_bytes'] += (int) $act->rx_bytes;
+            $activityTotalsByCatDev[$key]['tx_bytes'] += (int) $act->tx_bytes;
         }
 
         $mergedPerCat = [];
@@ -264,6 +270,11 @@ class TrafficWindowService
                     'is_online' => $device?->is_online ?? false,
                     'is_protected' => $device?->is_protected ?? false,
                     'is_blocked' => $device?->is_blocked ?? false,
+                    'access_profile' => $device?->access_profile ?: Device::PROFILE_NORMAL,
+                    'access_profile_label' => $device ? $device->accessProfileLabel() : 'Normal',
+                    'access_profile_reason' => $device?->access_profile_reason,
+                    'access_profile_schedule' => $device?->access_profile_schedule ?: Device::SCHEDULE_ALWAYS,
+                    'access_profile_enforced' => (bool) ($device?->access_profile_enforced ?? false),
                     'bandwidth_limit_up' => $device?->bandwidth_limit_up,
                     'bandwidth_limit_down' => $device?->bandwidth_limit_down,
                     'download_bytes' => $stats['rx_bytes'],
@@ -341,4 +352,3 @@ class TrafficWindowService
         })->all();
     }
 }
-

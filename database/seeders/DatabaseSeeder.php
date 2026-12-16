@@ -158,17 +158,7 @@ class DatabaseSeeder extends Seeder
 
     private function seedAlertRules(Router $router): void
     {
-        $rules = [
-            ['name' => 'Bandwidth WAN Hampir Penuh', 'metric_type' => AlertRule::METRIC_WAN_BANDWIDTH, 'threshold_value' => 85, 'duration_minutes' => 3, 'cooldown_minutes' => 15],
-            ['name' => 'Link ISP Terputus', 'metric_type' => AlertRule::METRIC_ISP_DOWN, 'threshold_value' => 3, 'duration_minutes' => 1, 'cooldown_minutes' => 15],
-            ['name' => 'Router MikroTik Tidak Terjangkau', 'metric_type' => AlertRule::METRIC_ROUTER_OFFLINE, 'threshold_value' => 1, 'duration_minutes' => 1, 'cooldown_minutes' => 15],
-            ['name' => 'User Melebihi Batas Bandwidth', 'metric_type' => AlertRule::METRIC_USER_BANDWIDTH, 'threshold_value' => 25, 'duration_minutes' => 2, 'cooldown_minutes' => 15],
-            ['name' => 'CPU Router Tinggi', 'metric_type' => AlertRule::METRIC_ROUTER_CPU, 'threshold_value' => 80, 'duration_minutes' => 2, 'cooldown_minutes' => 15],
-            ['name' => 'Deteksi Bypass DNS', 'metric_type' => AlertRule::METRIC_DNS_BYPASS, 'threshold_value' => 1, 'duration_minutes' => 1, 'cooldown_minutes' => 30],
-            ['name' => 'Polling Terhenti (> 5 Menit)', 'metric_type' => AlertRule::METRIC_POLLING_STALLED, 'threshold_value' => 5, 'duration_minutes' => 5, 'cooldown_minutes' => 15],
-        ];
-
-        foreach ($rules as $rule) {
+        foreach (AlertRule::defaultDefinitions() as $rule) {
             AlertRule::firstOrCreate(
                 ['router_id' => $router->id, 'metric_type' => $rule['metric_type']],
                 $rule + ['is_active' => true]

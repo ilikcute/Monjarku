@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import BarChart from '@/Components/BarChart.vue';
+import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import SortableTh from '@/Components/SortableTh.vue';
 import { useTableSort } from '@/composables/useTableSort';
 import {
@@ -13,6 +14,7 @@ import {
     Eye,
     FileSpreadsheet,
     FileText,
+    Gauge,
     Globe,
     Lightbulb,
     Router as RouterIcon,
@@ -23,10 +25,27 @@ import {
 const props = defineProps({
     report: { type: Object, default: null },
     schedule: { type: Object, required: true },
+    technicianMaxBlockMinutes: { type: Number, default: 60 },
+    accessProfileOptions: { type: Array, default: () => [] },
 });
 
 const page = usePage();
 const isAdmin = computed(() => Boolean(page.props.auth?.user?.is_admin));
+
+const modalMode = ref(null);
+const modalDevice = ref(null);
+
+function openCandidateControl(mode, candidate) {
+    modalMode.value = mode;
+    modalDevice.value = {
+        ...candidate,
+        id: candidate.device_id,
+        recommended_access_profile:
+            candidate.recommendation_code === 'block_game_sosmed' || candidate.recommendation_code === 'only_chat_google'
+                ? candidate.recommendation_code
+                : undefined,
+    };
+}
 
 const period = ref(props.report?.period || 'daily');
 const from = ref(props.report?.from || '');
@@ -505,20 +524,32 @@ function healthLabel(status) {
                                     <div class="mt-0.5 text-slate-500 dark:text-slate-400">{{ c.reason }}</div>
                                 </td>
                                 <td class="px-4 py-2.5 text-right">
-                                    <div class="inline-flex items-center gap-1.5">
+                                    <div class="inline-flex items-center gap-1">
                                         <Link
                                             :href="`/activities/device/${c.device_id}`"
                                             class="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                            title="Detail aktivitas domain perangkat"
                                         >
                                             <Eye class="h-3.5 w-3.5" /> Detail
                                         </Link>
-                                        <Link
+                                        <button
                                             v-if="isAdmin && !c.is_protected"
-                                            :href="`/devices?search=${encodeURIComponent(c.ip_address)}`"
+                                            type="button"
                                             class="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                            title="Terapkan profil akses Pola A / Pola B langsung"
+                                            @click="openCandidateControl('profile', c)"
                                         >
-                                            <SlidersHorizontal class="h-3.5 w-3.5" /> Atur
-                                        </Link>
+                                            <SlidersHorizontal class="h-3.5 w-3.5" /> Profil
+                                        </button>
+                                        <button
+                                            v-if="isAdmin && !c.is_protected"
+                                            type="button"
+                                            class="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-700 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                                            title="Atur limit bandwidth langsung"
+                                            @click="openCandidateControl('limit', c)"
+                                        >
+                                            <Gauge class="h-3.5 w-3.5" /> Limit
+                                        </button>
                                     </div>
                                 </td>
                             </tr>
@@ -744,5 +775,14 @@ function healthLabel(status) {
                 </div>
             </div>
         </div>
+
+        <DeviceControlModals
+            :mode="modalMode"
+            :device="modalDevice"
+            :is-admin="isAdmin"
+            :technician-max-block-minutes="technicianMaxBlockMinutes"
+            :access-profile-options="accessProfileOptions"
+            @close="modalMode = null"
+        />
     </AppLayout>
 </template>

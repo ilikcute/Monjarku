@@ -18,9 +18,9 @@ class RouterOsV6Client implements MikroTikClient
 
     private const STREAM_TIMEOUT = 8;
 
-    private const BLOCK_LIST_NAME = 'netwatch-blocked';
+    public const BLOCK_LIST_NAME = 'netwatch-blocked';
 
-    private const PROFILE_LISTS = [
+    public const PROFILE_LISTS = [
         Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-block-game-sosmed',
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-only-chat-google',
     ];
@@ -155,7 +155,7 @@ class RouterOsV6Client implements MikroTikClient
     public function fetchSimpleQueues(Router $router): array
     {
         $rows = $this->run($router, 'read', '/queue/simple/print', [
-            '=.proplist=name,target,bytes,max-limit',
+            '=.proplist=name,target,bytes,max-limit,disabled',
         ]);
 
         return $this->parseSimpleQueueRows($rows);
@@ -171,6 +171,10 @@ class RouterOsV6Client implements MikroTikClient
     {
         $result = [];
         foreach ($rows as $row) {
+            if (strtolower((string) ($row['disabled'] ?? 'false')) === 'true') {
+                continue;
+            }
+
             $target = trim((string) ($row['target'] ?? ''));
 
             // Skip empty or multi-IP group queues (comma-separated targets like PCQ VIP/Server groups)
@@ -363,28 +367,113 @@ class RouterOsV6Client implements MikroTikClient
 
         $socket = $this->connectAndLogin($router, 'write');
         try {
-            $existing = $this->command($socket, '/queue/simple/print', [
-                '?name='.$safeName,
-                '=.proplist=.id',
+            $allQueues = $this->command($socket, '/queue/simple/print', [
+                '=.proplist=.id,name,target,dst,disabled',
             ]);
 
-            if (! empty($existing[0]['.id'])) {
+            $existingId = null;
+            $existingIdx = null;
+            foreach ($allQueues as $idx => $row) {
+                if (($row['name'] ?? '') === $safeName && ! empty($row['.id'])) {
+                    $existingId = (string) $row['.id'];
+                    $existingIdx = $idx;
+                    break;
+                }
+            }
+
+            $placeBefore = $this->findSimpleQueueInsertBefore($allQueues, $ip);
+
+            if ($existingId !== null) {
                 $this->command($socket, '/queue/simple/set', [
-                    '=.id='.$existing[0]['.id'],
+                    '=.id='.$existingId,
                     '=target='.$target,
                     '=max-limit='.$maxLimit,
+                    '=disabled=no',
                 ]);
+
+                // Ensure existing queue sits above subnet/PCQ catch-all queues so packets actually match.
+                if ($placeBefore !== null && $existingIdx !== null && $existingIdx > $placeBefore['index']) {
+                    $this->command($socket, '/queue/simple/move', [
+                        '=numbers='.$existingId,
+                        '=destination='.$placeBefore['id'],
+                    ]);
+                }
             } else {
-                $this->command($socket, '/queue/simple/add', [
+                $params = [
                     '=name='.$safeName,
                     '=target='.$target,
                     '=max-limit='.$maxLimit,
                     '=comment=Managed by NetWatch',
-                ]);
+                ];
+                if ($placeBefore !== null) {
+                    $params[] = '=place-before='.$placeBefore['id'];
+                }
+                $this->command($socket, '/queue/simple/add', $params);
             }
         } finally {
             fclose($socket);
         }
+    }
+
+    /**
+     * Find the first active subnet/catch-all queue covering $ip (excluding local/HO bypass queues with dst)
+     * so a per-host /32 queue is placed above PCQ /24 queues instead of silently sitting behind them.
+     *
+     * @param  array<int, array<string, string>>  $rows
+     * @return array{id: string, index: int}|null
+     */
+    public function findSimpleQueueInsertBefore(array $rows, string $ip): ?array
+    {
+        foreach ($rows as $idx => $row) {
+            if (empty($row['.id']) || strtolower((string) ($row['disabled'] ?? 'false')) === 'true') {
+                continue;
+            }
+
+            $dst = trim((string) ($row['dst'] ?? ''));
+            if ($dst !== '' && $dst !== '0.0.0.0/0') {
+                continue;
+            }
+
+            $targets = array_filter(array_map('trim', explode(',', (string) ($row['target'] ?? ''))));
+            foreach ($targets as $cidr) {
+                if ($this->ipMatchesSubnetCidr($ip, $cidr)) {
+                    return ['id' => (string) $row['.id'], 'index' => (int) $idx];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function ipMatchesSubnetCidr(string $ip, string $cidr): bool
+    {
+        if (! str_contains($cidr, '/')) {
+            return false;
+        }
+
+        [$network, $prefixStr] = explode('/', $cidr, 2);
+        if (! ctype_digit($prefixStr)) {
+            return false;
+        }
+
+        $prefix = (int) $prefixStr;
+        if ($prefix < 0 || $prefix >= 32) {
+            return false;
+        }
+
+        $ipLong = ip2long($ip);
+        $netLong = ip2long($network);
+        if ($ipLong === false || $netLong === false) {
+            return false;
+        }
+
+        if ($prefix === 0) {
+            return true;
+        }
+
+        $mask = (-1 << (32 - $prefix)) & 0xFFFFFFFF;
+
+        return ($ipLong & $mask) === ($netLong & $mask);
     }
 
     public function removeSimpleQueue(Router $router, string $queueName): void
@@ -521,6 +610,34 @@ class RouterOsV6Client implements MikroTikClient
         } finally {
             fclose($socket);
         }
+    }
+
+    public function fetchAddressListIps(Router $router, array $lists): array
+    {
+        $wanted = array_fill_keys($lists, true);
+        $result = [];
+        foreach ($lists as $name) {
+            $result[$name] = [];
+        }
+
+        $rows = $this->run($router, 'read', '/ip/firewall/address-list/print', [
+            '=.proplist=list,address,disabled',
+        ]);
+
+        foreach ($rows as $row) {
+            $list = (string) ($row['list'] ?? '');
+            if (! isset($wanted[$list]) || strtolower((string) ($row['disabled'] ?? 'false')) === 'true') {
+                continue;
+            }
+
+            $raw = trim((string) ($row['address'] ?? ''));
+            $ip = str_ends_with($raw, '/32') ? substr($raw, 0, -3) : $raw;
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                $result[$list][$ip] = true;
+            }
+        }
+
+        return array_map(fn (array $ips) => array_keys($ips), $result);
     }
 
     /**

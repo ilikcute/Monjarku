@@ -71,4 +71,12 @@ interface MikroTikClient
     public function removeBlockedAddress(Router $router, string $ip): void;
 
     public function setAccessProfileAddress(Router $router, string $ip, string $profile, string $comment): void;
+
+    /**
+     * Fetch active IPv4 addresses belonging to specific firewall address-lists for two-way state sync.
+     *
+     * @param  array<int, string>  $lists
+     * @return array<string, array<int, string>>
+     */
+    public function fetchAddressListIps(Router $router, array $lists): array;
 }

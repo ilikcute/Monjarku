@@ -25,7 +25,6 @@ const isMultiRouter = computed(() => Boolean(page.props.routerContext?.is_all));
 const range = ref(props.filters.range || '24h');
 const domain = ref(props.filters.domain || '');
 const categoryId = ref(props.filters.category_id || '');
-const status = ref(props.filters.status || 'all');
 
 const modalMode = ref(null);
 const modalDevice = ref(null);
@@ -57,7 +56,6 @@ function applyFilters() {
             range: range.value,
             domain: domain.value,
             category_id: categoryId.value || undefined,
-            status: status.value,
         },
         { preserveState: true, replace: true }
     );

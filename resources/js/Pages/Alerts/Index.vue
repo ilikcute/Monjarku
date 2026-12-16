@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { Head, router, useForm, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Pagination from '@/Components/Pagination.vue';
@@ -61,7 +61,12 @@ const tgForm = useForm({
     weekly_report_day: props.telegram.weekly_report_day || 1,
 });
 
+const savingRuleId = ref(null);
+const testingTelegram = ref(false);
+
 function saveRule(rule) {
+    if (savingRuleId.value !== null) return;
+    savingRuleId.value = rule.id;
     router.patch(
         `/alerts/rules/${rule.id}`,
         {
@@ -70,7 +75,12 @@ function saveRule(rule) {
             cooldown_minutes: rule.cooldown_minutes,
             is_active: rule.is_active,
         },
-        { preserveScroll: true }
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                savingRuleId.value = null;
+            },
+        }
     );
 }
 
@@ -85,7 +95,18 @@ function saveTelegram() {
 }
 
 function sendTestTelegram() {
-    router.post('/alerts/telegram/test', {}, { preserveScroll: true });
+    if (testingTelegram.value) return;
+    testingTelegram.value = true;
+    router.post(
+        '/alerts/telegram/test',
+        {},
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                testingTelegram.value = false;
+            },
+        }
+    );
 }
 
 const unitForMetric = {
@@ -207,10 +228,11 @@ const unitForMetric = {
                         </button>
                         <button
                             type="button"
-                            class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                            :disabled="testingTelegram"
+                            class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
                             @click="sendTestTelegram"
                         >
-                            Kirim Pesan Tes
+                            {{ testingTelegram ? 'Mengirim Tes...' : 'Kirim Pesan Tes' }}
                         </button>
                     </div>
                 </form>
@@ -293,10 +315,11 @@ const unitForMetric = {
                                 <td v-if="isAdmin" class="px-4 py-3 text-right">
                                     <button
                                         type="button"
-                                        class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700 dark:bg-blue-600 dark:hover:bg-blue-700"
+                                        :disabled="savingRuleId === rule.id"
+                                        class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-700"
                                         @click="saveRule(rule)"
                                     >
-                                        Simpan
+                                        {{ savingRuleId === rule.id ? 'Menyimpan...' : 'Simpan' }}
                                     </button>
                                 </td>
                             </tr>
