@@ -127,7 +127,7 @@ class AlertController extends Controller
             'telegram_chat_id' => ['nullable', 'string', 'max:100'],
             'telegram_enabled' => ['required', 'boolean'],
             'daily_report_enabled' => ['required', 'boolean'],
-            'daily_report_time' => ['required', 'string', 'regex:/^\d{2}:\d{2}$/'],
+            'daily_report_time' => ['required', 'string', 'regex:/^([01]\d|2[0-3]):[0-5]\d$/'],
             'weekly_report_enabled' => ['required', 'boolean'],
             'weekly_report_day' => ['required', 'integer', 'min:1', 'max:7'],
         ]);

@@ -11,74 +11,86 @@ use App\Models\DnsBypassEvent;
 use App\Models\IspLinkCheck;
 use App\Models\Router;
 use App\Models\TrafficMetric;
+use Illuminate\Support\Facades\Cache;
 
 class AlertEvaluatorService
 {
     public function __construct(private readonly BandwidthCalculator $calculator) {}
 
     /**
-     * Evaluate all active alert rules for a router and dispatch Telegram jobs as needed.
+     * Evaluate active alert rules for a router under a per-router lock so concurrent scheduler commands never duplicate alerts.
      *
+     * @param  array<int, string>|null  $onlyMetricTypes
      * @return array<int, AlertEvent>
      */
-    public function evaluate(Router $router): array
+    public function evaluate(Router $router, ?array $onlyMetricTypes = null): array
     {
-        $rules = AlertRule::query()
-            ->where('router_id', $router->id)
-            ->where('is_active', true)
-            ->get();
+        $lock = Cache::lock("netwatch:alerts:{$router->id}", 30);
+        if (! $lock->get()) {
+            return [];
+        }
 
-        $createdEvents = [];
+        try {
+            $rules = AlertRule::query()
+                ->where('router_id', $router->id)
+                ->where('is_active', true)
+                ->when($onlyMetricTypes !== null, fn ($q) => $q->whereIn('metric_type', $onlyMetricTypes))
+                ->get();
 
-        foreach ($rules as $rule) {
-            $evaluation = $this->checkRule($router, $rule);
+            $createdEvents = [];
 
-            if ($evaluation['triggered']) {
-                $inCooldown = $rule->last_triggered_at !== null
-                    && $rule->last_triggered_at->copy()->addMinutes($rule->cooldown_minutes)->isFuture();
+            foreach ($rules as $rule) {
+                $evaluation = $this->checkRule($router, $rule);
 
-                if (! $inCooldown) {
+                if ($evaluation['triggered']) {
+                    $inCooldown = $rule->last_triggered_at !== null
+                        && $rule->last_triggered_at->copy()->addMinutes($rule->cooldown_minutes)->isFuture();
+
+                    if (! $inCooldown) {
+                        $event = AlertEvent::create([
+                            'router_id' => $router->id,
+                            'alert_rule_id' => $rule->id,
+                            'event_type' => 'triggered',
+                            'severity' => $evaluation['severity'],
+                            'title' => $rule->name,
+                            'message' => $evaluation['message'],
+                            'current_value' => $evaluation['current_value'],
+                            'telegram_status' => 'pending',
+                            'created_at' => now(),
+                        ]);
+
+                        $rule->update([
+                            'is_currently_firing' => true,
+                            'last_triggered_at' => now(),
+                        ]);
+
+                        SendTelegramAlertJob::dispatch($event->id);
+                        $createdEvents[] = $event;
+                    }
+                } elseif ($rule->is_currently_firing) {
                     $event = AlertEvent::create([
                         'router_id' => $router->id,
                         'alert_rule_id' => $rule->id,
-                        'event_type' => 'triggered',
-                        'severity' => $evaluation['severity'],
-                        'title' => $rule->name,
-                        'message' => $evaluation['message'],
+                        'event_type' => 'resolved',
+                        'severity' => 'info',
+                        'title' => "{$rule->name} — Kembali Normal",
+                        'message' => $evaluation['resolved_message'],
                         'current_value' => $evaluation['current_value'],
                         'telegram_status' => 'pending',
                         'created_at' => now(),
                     ]);
 
-                    $rule->update([
-                        'is_currently_firing' => true,
-                        'last_triggered_at' => now(),
-                    ]);
+                    $rule->update(['is_currently_firing' => false]);
 
                     SendTelegramAlertJob::dispatch($event->id);
                     $createdEvents[] = $event;
                 }
-            } elseif ($rule->is_currently_firing) {
-                $event = AlertEvent::create([
-                    'router_id' => $router->id,
-                    'alert_rule_id' => $rule->id,
-                    'event_type' => 'resolved',
-                    'severity' => 'info',
-                    'title' => "{$rule->name} — Kembali Normal",
-                    'message' => $evaluation['resolved_message'],
-                    'current_value' => $evaluation['current_value'],
-                    'telegram_status' => 'pending',
-                    'created_at' => now(),
-                ]);
-
-                $rule->update(['is_currently_firing' => false]);
-
-                SendTelegramAlertJob::dispatch($event->id);
-                $createdEvents[] = $event;
             }
-        }
 
-        return $createdEvents;
+            return $createdEvents;
+        } finally {
+            $lock->release();
+        }
     }
 
     /**
@@ -156,11 +168,13 @@ class AlertEvaluatorService
         $avgPeakBps = (int) round($buckets->avg());
         $percent = round(($avgPeakBps / $capacityBps) * 100, 1);
 
-        // Require all minute buckets in the duration window to stay above threshold when duration > 1 min.
-        $allAbove = $buckets->every(
-            fn (int $bps) => (($bps / $capacityBps) * 100) >= $threshold
-        );
-        $triggered = $percent >= $threshold && ($rule->duration_minutes <= 1 || $allAbove);
+        // Require full duration_minutes of minute buckets above threshold so 1-minute startup spikes never trigger.
+        $requiredBuckets = max(1, (int) $rule->duration_minutes);
+        $allAbove = $buckets->count() >= $requiredBuckets
+            && $buckets->every(
+                fn (int $bps) => (($bps / $capacityBps) * 100) >= $threshold
+            );
+        $triggered = $percent >= $threshold && ($requiredBuckets <= 1 || $allAbove);
 
         return [
             'triggered' => $triggered,
@@ -287,12 +301,30 @@ class AlertEvaluatorService
     private function checkRouterCpu(Router $router, AlertRule $rule): array
     {
         $threshold = (float) ($rule->threshold_value ?? 80);
-        $triggered = $router->status === 'online' && $router->cpu_load >= $threshold;
+        $isHigh = $router->status === 'online' && $router->cpu_load >= $threshold;
+        $durationMinutes = max(1, (int) $rule->duration_minutes);
+        $streakKey = "netwatch:alert_cpu_high_since:{$router->id}:{$rule->id}";
+
+        if (! $isHigh) {
+            Cache::forget($streakKey);
+            $triggered = false;
+        } elseif ($durationMinutes <= 1) {
+            $triggered = true;
+        } else {
+            $sinceTs = Cache::get($streakKey);
+            if ($sinceTs === null) {
+                $sinceTs = now()->timestamp;
+                Cache::put($streakKey, $sinceTs, now()->addMinutes($durationMinutes + 10));
+            }
+            $elapsedMinutes = (now()->timestamp - (int) $sinceTs) / 60;
+            $triggered = $elapsedMinutes >= ($durationMinutes - 1);
+        }
 
         return [
             'triggered' => $triggered,
             'severity' => $router->cpu_load >= 90 ? 'critical' : 'warning',
-            'message' => "Beban CPU router {$router->name} mencapai {$router->cpu_load}% (ambang {$threshold}%).",
+            'message' => "Beban CPU router {$router->name} mencapai {$router->cpu_load}% (ambang {$threshold}%"
+                .($durationMinutes > 1 ? " selama {$durationMinutes} menit)." : ').'),
             'resolved_message' => "Beban CPU router {$router->name} kembali normal di {$router->cpu_load}%.",
             'current_value' => "{$router->cpu_load}%",
         ];
@@ -303,10 +335,12 @@ class AlertEvaluatorService
      */
     private function checkDnsBypass(Router $router, AlertRule $rule): array
     {
-        $since = $rule->last_triggered_at ?? now()->subMinutes(max(5, $rule->cooldown_minutes));
+        // Use a rolling cooldown window instead of last_triggered_at so DNS bypass does not emit a false "resolved" 1 minute after firing.
+        $windowMinutes = max(5, (int) $rule->cooldown_minutes);
+        $since = now()->subMinutes($windowMinutes);
         $recent = DnsBypassEvent::query()
             ->where('router_id', $router->id)
-            ->where('last_detected_at', '>', $since)
+            ->where('last_detected_at', '>=', $since)
             ->orderByDesc('last_detected_at')
             ->get();
 
@@ -319,7 +353,7 @@ class AlertEvaluatorService
             'message' => $sample
                 ? "Terdeteksi {$recent->count()} perangkat mencoba DNS di luar router (terbaru: {$sample->source_ip} via {$sample->bypass_type})."
                 : '',
-            'resolved_message' => 'Tidak ada percobaan bypass DNS baru.',
+            'resolved_message' => "Tidak ada percobaan bypass DNS baru dalam {$windowMinutes} menit terakhir.",
             'current_value' => "{$recent->count()} perangkat",
         ];
     }

@@ -121,7 +121,9 @@ const latencyDatasets = computed(() => [
                         </div>
                         <div>
                             <div class="text-xs text-slate-500">Uptime 24 Jam</div>
-                            <div class="mt-0.5 text-lg font-bold text-emerald-600 dark:text-emerald-400">{{ t.uptime_24h_percent }}%</div>
+                            <div class="mt-0.5 text-lg font-bold text-emerald-600 dark:text-emerald-400">
+                                {{ t.uptime_24h_percent !== null ? `${t.uptime_24h_percent}%` : '-' }}
+                            </div>
                         </div>
                     </div>
                     <p class="mt-3 text-[11px] text-slate-400">

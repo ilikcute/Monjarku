@@ -5,11 +5,13 @@ use App\Models\AlertEvent;
 use App\Models\AlertRule;
 use App\Models\Device;
 use App\Models\DeviceTrafficSample;
+use App\Models\DnsBypassEvent;
 use App\Models\NotificationSetting;
 use App\Models\Router;
 use App\Models\TrafficMetric;
 use App\Services\AlertEvaluatorService;
 use App\Services\TelegramNotifier;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 
@@ -214,4 +216,131 @@ it('sums multi-WAN interface bandwidth per minute instead of averaging when eval
     expect($events[0]->event_type)->toBe('triggered');
     expect($events[0]->severity)->toBe('critical');
     expect($events[0]->current_value)->toBe('97.3%');
+});
+
+it('prevents DNS bypass 1-minute resolved spam, enforces WAN/CPU duration_minutes, and scopes metric-only evaluation', function () {
+    Queue::fake();
+
+    $start = Carbon::create(2026, 12, 16, 10, 0, 0, 'Asia/Jakarta');
+    Carbon::setTestNow($start);
+
+    try {
+        $router = Router::create([
+            'name' => 'MikroTik 236',
+            'host' => '172.31.253.236',
+            'port' => 8728,
+            'wan_interface' => 'ether1',
+            'wan_capacity_mbps' => 100,
+            'status' => 'online',
+            'cpu_load' => 91,
+            'last_polled_at' => now(),
+            'is_active' => true,
+        ]);
+
+        AlertRule::create([
+            'router_id' => $router->id,
+            'name' => 'Deteksi Bypass DNS',
+            'metric_type' => AlertRule::METRIC_DNS_BYPASS,
+            'threshold_value' => 1,
+            'duration_minutes' => 1,
+            'cooldown_minutes' => 15,
+            'is_active' => true,
+        ]);
+        AlertRule::create([
+            'router_id' => $router->id,
+            'name' => 'Bandwidth WAN Penuh',
+            'metric_type' => AlertRule::METRIC_WAN_BANDWIDTH,
+            'threshold_value' => 85,
+            'duration_minutes' => 3,
+            'cooldown_minutes' => 15,
+            'is_active' => true,
+        ]);
+        AlertRule::create([
+            'router_id' => $router->id,
+            'name' => 'CPU Tinggi',
+            'metric_type' => AlertRule::METRIC_ROUTER_CPU,
+            'threshold_value' => 80,
+            'duration_minutes' => 3,
+            'cooldown_minutes' => 15,
+            'is_active' => true,
+        ]);
+        AlertRule::create([
+            'router_id' => $router->id,
+            'name' => 'Polling Mandek',
+            'metric_type' => AlertRule::METRIC_POLLING_STALLED,
+            'threshold_value' => 5,
+            'duration_minutes' => 1,
+            'cooldown_minutes' => 15,
+            'is_active' => true,
+        ]);
+
+        DnsBypassEvent::create([
+            'router_id' => $router->id,
+            'source_ip' => '192.168.25.20',
+            'bypass_type' => DnsBypassEvent::TYPE_DOH,
+            'target_info' => '1.1.1.1:443',
+            'hit_count' => 1,
+            'first_detected_at' => now(),
+            'last_detected_at' => now(),
+        ]);
+
+        // Only 1 WAN bucket above 85% -> must NOT fire for 3-minute duration rule.
+        TrafficMetric::create([
+            'router_id' => $router->id,
+            'interface_name' => 'ether1',
+            'rx_bytes_counter' => 10_000,
+            'tx_bytes_counter' => 1_000,
+            'rx_bps' => 92_000_000,
+            'tx_bps' => 2_000_000,
+            'recorded_at' => now(),
+        ]);
+
+        $evaluator = app(AlertEvaluatorService::class);
+
+        // Scoped check-health evaluation only checks polling_stalled -> 0 events when router just polled.
+        expect($evaluator->evaluate($router, [AlertRule::METRIC_POLLING_STALLED]))->toHaveCount(0);
+
+        // Minute 0: only DNS bypass fires; WAN (1 bucket < 3) and CPU (0 min < 3) must wait.
+        $ev0 = $evaluator->evaluate($router->fresh());
+        expect($ev0)->toHaveCount(1);
+        expect($ev0[0]->title)->toBe('Deteksi Bypass DNS');
+        expect($ev0[0]->event_type)->toBe('triggered');
+
+        // Minute 1: DNS bypass must NOT emit a false "resolved" 1 minute later; CPU still waiting.
+        Carbon::setTestNow($start->copy()->addMinute());
+        TrafficMetric::create([
+            'router_id' => $router->id,
+            'interface_name' => 'ether1',
+            'rx_bytes_counter' => 20_000,
+            'tx_bytes_counter' => 2_000,
+            'rx_bps' => 93_000_000,
+            'tx_bps' => 2_000_000,
+            'recorded_at' => now(),
+        ]);
+        expect($evaluator->evaluate($router->fresh()))->toHaveCount(0);
+
+        // Minute 2: now 3 consecutive WAN buckets & 3 minutes of high CPU -> both fire; DNS bypass still quiet.
+        Carbon::setTestNow($start->copy()->addMinutes(2));
+        TrafficMetric::create([
+            'router_id' => $router->id,
+            'interface_name' => 'ether1',
+            'rx_bytes_counter' => 30_000,
+            'tx_bytes_counter' => 3_000,
+            'rx_bps' => 94_000_000,
+            'tx_bps' => 2_000_000,
+            'recorded_at' => now(),
+        ]);
+        $ev2 = $evaluator->evaluate($router->fresh());
+        expect(collect($ev2)->pluck('title')->sort()->values()->all())
+            ->toBe(['Bandwidth WAN Penuh', 'CPU Tinggi']);
+
+        // Minute 16 (past 15m cooldown with no new DNS bypass) -> DNS bypass resolves cleanly once.
+        Carbon::setTestNow($start->copy()->addMinutes(16));
+        $router->update(['cpu_load' => 15]);
+        $ev16 = $evaluator->evaluate($router->fresh());
+        expect(collect($ev16)->where('event_type', 'resolved')->pluck('title')->contains('Deteksi Bypass DNS — Kembali Normal'))
+            ->toBeTrue();
+    } finally {
+        Carbon::setTestNow();
+    }
 });

@@ -313,7 +313,8 @@ it('discovers routed LAN devices from Simple Queues and active connections when 
     expect($aris->bandwidth_limit_down)->toBe('1M');
     expect($client201)->not->toBeNull();
     expect($client201->is_online)->toBeTrue();
-    expect($client201->current_rx_bps)->toBeGreaterThan(0);
+    expect($client201->last_rx_bytes)->toBe(12_000_000);
+    expect($client201->current_rx_bps)->toBe(0);
     expect(Device::where('ip_address', '8.8.8.8')->exists())->toBeFalse();
     expect(Device::where('ip_address', '0.0.0.0')->exists())->toBeFalse();
     expect(Device::where('ip_address', '10.10.20.255')->exists())->toBeFalse();
@@ -576,6 +577,7 @@ it('syncs MikroTik Simple Queue group membership onto devices and protects manua
     ]);
 
     $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
     $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
     $mock->shouldReceive('fetchInterfaces')->andReturn([]);
     $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
@@ -658,6 +660,7 @@ it('refreshes existing DoH bypass events hourly from nw-dns-bypass, auto-clears 
     ]);
 
     $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
     $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
     $mock->shouldReceive('fetchInterfaces')->andReturn([]);
     $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
@@ -722,6 +725,7 @@ it('clears stale single-host queue limits when removed on MikroTik and preserves
 
     // 1. Transient failure fetching queues must NOT wipe DB limits.
     $failMock = Mockery::mock(RouterOsV6Client::class);
+    $failMock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
     $failMock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
     $failMock->shouldReceive('fetchInterfaces')->andReturn([]);
     $failMock->shouldReceive('fetchDhcpLeases')->andReturn([]);
@@ -741,6 +745,7 @@ it('clears stale single-host queue limits when removed on MikroTik and preserves
 
     // 2. Successful poll with only .88 queued clears stale .53 limit while keeping .88 intact.
     $okMock = Mockery::mock(RouterOsV6Client::class);
+    $okMock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
     $okMock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
     $okMock->shouldReceive('fetchInterfaces')->andReturn([]);
     $okMock->shouldReceive('fetchDhcpLeases')->andReturn([]);
@@ -769,4 +774,42 @@ it('clears stale single-host queue limits when removed on MikroTik and preserves
     expect($stale->fresh()->bandwidth_limit_down)->toBeNull();
     expect($kept->fresh()->queue_name)->toBe('netwatch-192.168.25.88');
     expect($kept->fresh()->bandwidth_limit_down)->toBe('5M');
+});
+
+it('treats first active-connection fallback reading for a new device as baseline without a fake Mbps spike', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+
+    $makeMock = function (int $rxBytes) {
+        $m = Mockery::mock(MikroTikClient::class);
+        $m->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+        $m->shouldReceive('fetchInterfaces')->andReturn([]);
+        $m->shouldReceive('fetchDhcpLeases')->andReturn([]);
+        $m->shouldReceive('fetchArpEntries')->andReturn([]);
+        $m->shouldReceive('fetchSimpleQueues')->andReturn([]);
+        $m->shouldReceive('fetchActiveConnections')->andReturn([
+            ['src_ip' => '192.168.25.111', 'dst_ip' => '142.250.1.1', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => $rxBytes, 'tx_bytes' => 100_000, 'tls_host' => null],
+        ]);
+        $m->shouldReceive('fetchDnsCache')->andReturn([]);
+        $m->shouldReceive('fetchFirewallCounters')->andReturn([]);
+        $m->shouldReceive('fetchAddressListIps')->andReturn([]);
+        $m->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+
+        return $m;
+    };
+
+    // 1st poll: brand-new device with already-open 100MB connection -> baseline only (0 bps, no fake sample).
+    app()->instance(MikroTikClient::class, $makeMock(100_000_000));
+    app(PollingService::class)->pollRouter($router);
+    $dev = Device::where('ip_address', '192.168.25.111')->firstOrFail();
+    expect($dev->last_rx_bytes)->toBe(100_000_000);
+    expect($dev->current_rx_bps)->toBe(0);
+    expect(DeviceTrafficSample::where('device_id', $dev->id)->count())->toBe(0);
+
+    // 2nd poll: +15MB over 60s -> real 2 Mbps rate recorded.
+    app()->instance(MikroTikClient::class, $makeMock(115_000_000));
+    app(PollingService::class)->pollRouter($router->fresh());
+    expect($dev->fresh()->current_rx_bps)->toBe(2_000_000);
+    expect(DeviceTrafficSample::where('device_id', $dev->id)->count())->toBe(1);
 });

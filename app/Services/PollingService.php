@@ -41,58 +41,64 @@ class PollingService
         }
 
         try {
-            $now = Carbon::now();
+            $runPoll = function () use ($router): array {
+                $now = Carbon::now();
 
-            $resource = $this->client->fetchResource($router);
-            $interfaces = $this->client->fetchInterfaces($router);
-            // Sub-collectors fail gracefully so device discovery still works even if a RouterOS feature isn't configured yet.
-            $dhcpLeases = $this->safeFetch($router, 'dhcp_leases', fn () => $this->client->fetchDhcpLeases($router));
-            $arpEntries = $this->safeFetch($router, 'arp_entries', fn () => $this->client->fetchArpEntries($router));
-            $queues = $this->safeFetchSimpleQueues($router);
-            $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
-            $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
-            $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
-            $addressLists = $this->safeFetchAddressLists($router);
+                $resource = $this->client->fetchResource($router);
+                $interfaces = $this->client->fetchInterfaces($router);
+                // Sub-collectors fail gracefully so device discovery still works even if a RouterOS feature isn't configured yet.
+                $dhcpLeases = $this->safeFetch($router, 'dhcp_leases', fn () => $this->client->fetchDhcpLeases($router));
+                $arpEntries = $this->safeFetch($router, 'arp_entries', fn () => $this->client->fetchArpEntries($router));
+                $queues = $this->safeFetchSimpleQueues($router);
+                $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
+                $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
+                $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
+                $addressLists = $this->safeFetchAddressLists($router);
 
-            $router->update([
-                'status' => 'online',
-                'cpu_load' => $resource['cpu_load'],
-                'memory_used_mb' => $resource['memory_used_mb'],
-                'memory_total_mb' => $resource['memory_total_mb'],
-                'uptime' => $resource['uptime'],
-                'routeros_version' => $resource['version'],
-                'last_polled_at' => $now,
-                'last_error' => null,
-            ]);
+                $router->update([
+                    'status' => 'online',
+                    'cpu_load' => $resource['cpu_load'],
+                    'memory_used_mb' => $resource['memory_used_mb'],
+                    'memory_total_mb' => $resource['memory_total_mb'],
+                    'uptime' => $resource['uptime'],
+                    'routeros_version' => $resource['version'],
+                    'last_polled_at' => $now,
+                    'last_error' => null,
+                ]);
 
-            $this->recordInterfaceMetrics($router, $interfaces, $now);
-            $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues ?? [], $connections, $now);
-            if ($addressLists !== null) {
-                $this->syncAddressListStates($router, $addressLists, $devicesByIp);
-            }
-            if ($queues !== null) {
-                $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
-            }
-            $queueGroups = $this->client instanceof RouterOsV6Client ? $this->client->lastQueueGroups($router) : null;
-            if ($queueGroups !== null) {
-                $this->syncSimpleQueueGroups($router, $queueGroups, $devicesByIp);
-            }
-            $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues ?? [], $devicesByIp, $now);
-            // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
-            $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
-            $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
-            if ($addressLists !== null) {
-                $this->syncAddressListDnsBypass($router, $addressLists, $devicesByIp, $now);
-            }
-            $this->clearStaleDnsBypassFlags($router, $addressLists, $devicesByIp, $now);
-            $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
-            $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
-            $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
-            $this->pollIspTargets($router, $now);
+                $this->recordInterfaceMetrics($router, $interfaces, $now);
+                $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues ?? [], $connections, $now);
+                if ($addressLists !== null) {
+                    $this->syncAddressListStates($router, $addressLists, $devicesByIp);
+                }
+                if ($queues !== null) {
+                    $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
+                }
+                $queueGroups = $this->client instanceof RouterOsV6Client ? $this->client->lastQueueGroups($router) : null;
+                if ($queueGroups !== null) {
+                    $this->syncSimpleQueueGroups($router, $queueGroups, $devicesByIp);
+                }
+                $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues ?? [], $devicesByIp, $now);
+                // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
+                $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
+                $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
+                if ($addressLists !== null) {
+                    $this->syncAddressListDnsBypass($router, $addressLists, $devicesByIp, $now);
+                }
+                $this->clearStaleDnsBypassFlags($router, $addressLists, $devicesByIp, $now);
+                $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
+                $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
+                $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
+                $this->pollIspTargets($router, $now);
 
-            $this->alerts->evaluate($router->fresh());
+                $this->alerts->evaluate($router->fresh());
 
-            return ['ok' => true];
+                return ['ok' => true];
+            };
+
+            return $this->client instanceof RouterOsV6Client
+                ? $this->client->withReadSession($router, $runPoll)
+                : $runPoll();
         } catch (Throwable $e) {
             $router->update([
                 'status' => 'offline',
@@ -294,9 +300,13 @@ class PollingService
 
         foreach ($totalsByIp as $ip => $totals) {
             $device = $devicesByIp[$ip];
+            // Treat first fallback reading as baseline so already-open long connections do not create a false Mbps spike.
+            $prevRx = (int) ($device->last_rx_bytes ?? 0);
+            $prevTx = (int) ($device->last_tx_bytes ?? 0);
+            $hasBaseline = $prevRx > 0 || $prevTx > 0;
             // When active connections close, the summed counter drops; treat negative deltas as 0 to avoid 3x-10x phantom inflation.
-            $rxDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_rx_bytes ?? 0), $totals['rx']) ?? 0;
-            $txDelta = $this->calculator->calculateDeltaBytes((int) ($device->last_tx_bytes ?? 0), $totals['tx']) ?? 0;
+            $rxDelta = $hasBaseline ? ($this->calculator->calculateDeltaBytes($prevRx, $totals['rx']) ?? 0) : 0;
+            $txDelta = $hasBaseline ? ($this->calculator->calculateDeltaBytes($prevTx, $totals['tx']) ?? 0) : 0;
             $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
             $txBps = $this->calculator->calculateBps($txDelta, $interval);
 

@@ -170,7 +170,10 @@ const ranges = [
     { id: '30d', label: '30 Hari' },
 ];
 
-async function fetchMetrics() {
+async function fetchMetrics(isAuto = false) {
+    if (isAuto === true && (refreshing.value || document.hidden)) {
+        return;
+    }
     refreshing.value = true;
     try {
         const params = new URLSearchParams({
@@ -210,7 +213,7 @@ async function fetchMetrics() {
 function restartTimer() {
     if (timerId) clearInterval(timerId);
     if (ui.autoRefreshEnabled) {
-        timerId = setInterval(fetchMetrics, ui.refreshIntervalSeconds * 1000);
+        timerId = setInterval(() => fetchMetrics(true), ui.refreshIntervalSeconds * 1000);
     }
 }
 

@@ -183,7 +183,7 @@ class DashboardController extends Controller
             'interfaces' => array_values($interfaceOptions),
             'active_interface' => $selectedOption['value'],
             'range' => $range,
-            'chart' => $this->buildTrafficSeries($chartRouter, $selectedOption['interface'], $range),
+            'chart' => $isMulti ? null : $this->buildTrafficSeries($chartRouter, $selectedOption['interface'], $range),
             'top_users' => $this->buildTopUsersPayload($routerIds),
             'recent_alerts' => $this->buildRecentAlertsPayload($routerIds, $tz),
         ];
@@ -461,7 +461,7 @@ class DashboardController extends Controller
                 'last_error' => $router->last_error,
                 'interfaces' => $routerIfaceOptions,
                 'active_interface' => $activeRouterIface,
-                'chart' => $this->buildTrafficSeries($router, $activeRouterIface, $range),
+                'chart' => $isMulti ? $this->buildTrafficSeries($router, $activeRouterIface, $range) : null,
             ],
             'wan_rx_bps' => $rWanRx,
             'wan_tx_bps' => $rWanTx,

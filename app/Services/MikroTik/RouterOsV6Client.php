@@ -41,6 +41,36 @@ class RouterOsV6Client implements MikroTikClient
     /** @var array<int, array<string, string>> */
     private array $lastQueueGroups = [];
 
+    /** @var array<int, resource> */
+    private array $readSockets = [];
+
+    /** @var array<int, bool> */
+    private array $activeReadSessions = [];
+
+    /**
+     * Reuse one authenticated RouterOS read socket across all read commands in a polling cycle.
+     *
+     * @template TReturn
+     *
+     * @param  callable(): TReturn  $callback
+     * @return TReturn
+     */
+    public function withReadSession(Router $router, callable $callback): mixed
+    {
+        $routerId = (int) $router->id;
+        $alreadyOpen = ! empty($this->activeReadSessions[$routerId]);
+        $this->activeReadSessions[$routerId] = true;
+
+        try {
+            return $callback();
+        } finally {
+            if (! $alreadyOpen) {
+                unset($this->activeReadSessions[$routerId]);
+                $this->closeReadSocket($routerId);
+            }
+        }
+    }
+
     public function testConnection(Router $router, string $mode = 'read'): array
     {
         try {
@@ -773,11 +803,39 @@ class RouterOsV6Client implements MikroTikClient
      */
     protected function run(Router $router, string $mode, string $command, array $params = []): array
     {
+        $routerId = (int) $router->id;
+        if ($mode === 'read' && ! empty($this->activeReadSessions[$routerId])) {
+            $socket = $this->readSockets[$routerId] ?? null;
+            if (! is_resource($socket) || feof($socket)) {
+                $this->closeReadSocket($routerId);
+                $socket = $this->connectAndLogin($router, 'read');
+                $this->readSockets[$routerId] = $socket;
+            }
+
+            try {
+                return $this->command($socket, $command, $params);
+            } catch (\Throwable $e) {
+                // Close on any trap/timeout/EOF so the next sub-collector starts with a clean session.
+                $this->closeReadSocket($routerId);
+                throw $e;
+            }
+        }
+
         $socket = $this->connectAndLogin($router, $mode);
         try {
             return $this->command($socket, $command, $params);
         } finally {
             fclose($socket);
+        }
+    }
+
+    private function closeReadSocket(int $routerId): void
+    {
+        if (isset($this->readSockets[$routerId])) {
+            if (is_resource($this->readSockets[$routerId])) {
+                @fclose($this->readSockets[$routerId]);
+            }
+            unset($this->readSockets[$routerId]);
         }
     }
 

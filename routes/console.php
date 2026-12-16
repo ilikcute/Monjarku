@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\AlertRule;
 use App\Models\NotificationSetting;
 use App\Models\Router;
 use App\Services\AlertEvaluatorService;
@@ -30,7 +31,7 @@ Artisan::command('netwatch:check-health', function (AlertEvaluatorService $alert
     $routers = Router::query()->where('is_active', true)->get();
 
     foreach ($routers as $router) {
-        $events = $alerts->evaluate($router);
+        $events = $alerts->evaluate($router, [AlertRule::METRIC_POLLING_STALLED]);
         $this->line("[{$router->name}] Self-health check selesai, alert baru: ".count($events));
     }
 })->purpose('Periksa kesehatan polling NetWatch (peringatan bila berhenti > 5 menit).');

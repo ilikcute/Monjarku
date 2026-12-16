@@ -15,6 +15,8 @@ use App\Models\TrafficAggregate;
 use App\Models\TrafficMetric;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Throwable;
 
 class ReportService
 {
@@ -50,13 +52,21 @@ class ReportService
 
         $categoryMeta = ServiceCategory::all()->keyBy('id');
         $traffic = $this->buildTrafficAndHourlyPattern($routers, $interval, $start, $end);
-        $categories = $this->buildCategoryBreakdown($routerIds, $categoryMeta, $start, $end);
+        $categoryAnalysis = $this->buildCategoryAndWorkHours($routers, $categoryMeta, $traffic['hourly_pattern'], $start, $end);
+        $categories = $categoryAnalysis['categories'];
+        $workHours = $categoryAnalysis['work_hours'];
         $ispStats = $this->buildIspStats($routerIds, $start, $end);
         $incidentSummary = $this->buildIncidents($routerIds, $start, $end);
-        $workHours = $this->buildWorkHoursAnalysis($routerIds, $categoryMeta, $traffic['hourly_pattern'], $start, $end);
         $topDomains = $this->buildTopDomains($routerIds, $categoryMeta, $start, $end);
         $deviceAnalytics = $this->buildDeviceAnalytics($routerIds, $isMulti, $categoryMeta, $start, $end);
-        $routerComparison = $this->buildRouterComparison($routers, $categoryMeta, $traffic['by_router'], $start, $end);
+        $routerComparison = $this->buildRouterComparison(
+            $routers,
+            $traffic['by_router'],
+            $categoryAnalysis['by_router'],
+            $deviceAnalytics['active_by_router'],
+            $start,
+            $end,
+        );
 
         $capacitySummary = $this->evaluateCapacity($traffic['peak_rx_bps'], $traffic['p95_rx_bps'], $totalCapacityMbps);
         $productivitySummary = $this->evaluateProductivity($categories);
@@ -285,16 +295,23 @@ class ReportService
         $busiestHour = null;
         $busiestBps = -1;
 
+        $primaryRouter = $routers->first();
+        $workStartHour = (int) substr((string) ($primaryRouter?->work_hours_start ?: '08:00'), 0, 2);
+        $workEndHour = (int) substr((string) ($primaryRouter?->work_hours_end ?: '17:00'), 0, 2);
+
         foreach ($hourlyTotals as $slot) {
             $avgRx = $slot['count'] > 0 ? (int) round($slot['rx_bps_sum'] / $slot['count']) : 0;
             $avgTx = $slot['count'] > 0 ? (int) round($slot['tx_bps_sum'] / $slot['count']) : 0;
             $total = $avgRx + $avgTx;
             $hourLabel = sprintf('%02d:00', $slot['hour']);
+            $isWorkSlot = $workStartHour <= $workEndHour
+                ? ($slot['hour'] >= $workStartHour && $slot['hour'] < $workEndHour)
+                : ($slot['hour'] >= $workStartHour || $slot['hour'] < $workEndHour);
 
             $hourlyPattern[] = [
                 'hour' => $hourLabel,
                 'hour_num' => $slot['hour'],
-                'is_work_hour' => $slot['hour'] >= self::WORK_HOUR_START && $slot['hour'] < self::WORK_HOUR_END,
+                'is_work_hour' => $isWorkSlot,
                 'avg_rx_bps' => $avgRx,
                 'avg_tx_bps' => $avgTx,
                 'avg_total_bps' => $total,
@@ -319,57 +336,23 @@ class ReportService
     }
 
     /**
-     * @param  array<int, int>  $routerIds
-     * @param  Collection<int, ServiceCategory>  $categoryMeta
-     * @return array<int, array<string, mixed>>
-     */
-    private function buildCategoryBreakdown(array $routerIds, Collection $categoryMeta, Carbon $start, Carbon $end): array
-    {
-        $catTotals = CategoryTrafficSample::query()
-            ->selectRaw('service_category_id, SUM(rx_bytes_delta) as rx_bytes, SUM(tx_bytes_delta) as tx_bytes')
-            ->whereIn('router_id', $routerIds)
-            ->whereBetween('recorded_at', [$start, $end])
-            ->groupBy('service_category_id')
-            ->orderByRaw('(SUM(rx_bytes_delta) + SUM(tx_bytes_delta)) DESC')
-            ->get();
-
-        $grandBytes = max(1, (int) $catTotals->sum(fn ($r) => (int) $r->rx_bytes + (int) $r->tx_bytes));
-
-        return $catTotals->map(function ($row) use ($categoryMeta, $grandBytes): array {
-            /** @var ServiceCategory|null $cat */
-            $cat = $categoryMeta->get($row->service_category_id);
-            $slug = (string) ($cat?->slug ?? 'lainnya');
-            $total = (int) $row->rx_bytes + (int) $row->tx_bytes;
-
-            return [
-                'id' => $row->service_category_id,
-                'slug' => $slug,
-                'name' => $cat?->name ?? 'Lainnya',
-                'color' => $cat?->color ?? '#64748b',
-                'is_non_work' => in_array($slug, self::NON_WORK_SLUGS, true),
-                'total_bytes' => $total,
-                'total_formatted' => $this->calculator->formatBytes($total),
-                'percent' => round(($total / $grandBytes) * 100, 1),
-            ];
-        })->values()->all();
-    }
-
-    /**
-     * Compare work hours (08:00-17:00 WIB) vs off-hours bandwidth & non-work traffic ratio.
+     * Single-pass category breakdown, per-router non-work totals, and configured work-hours analysis.
      *
-     * @param  array<int, int>  $routerIds
+     * @param  Collection<int, Router>  $routers
      * @param  Collection<int, ServiceCategory>  $categoryMeta
      * @param  array<int, array<string, mixed>>  $hourlyPattern
-     * @return array<string, mixed>
+     * @return array{categories: array<int, array<string, mixed>>, work_hours: array<string, mixed>, by_router: array<int, array{total: int, non_work: int}>}
      */
-    private function buildWorkHoursAnalysis(
-        array $routerIds,
+    private function buildCategoryAndWorkHours(
+        Collection $routers,
         Collection $categoryMeta,
         array $hourlyPattern,
         Carbon $start,
         Carbon $end,
     ): array {
-        $tz = config('netwatch.timezone', 'Asia/Jakarta');
+        $routerIds = $routers->pluck('id')->all();
+        $routersById = $routers->keyBy('id');
+        $dbTz = config('app.timezone', 'UTC');
         $nonWorkCatIds = $categoryMeta
             ->filter(fn (ServiceCategory $c) => in_array($c->slug, self::NON_WORK_SLUGS, true))
             ->keys()
@@ -380,22 +363,50 @@ class ReportService
         $workNonWorkBytes = 0;
         $offTotalBytes = 0;
         $offNonWorkBytes = 0;
+        $catTotals = [];
+        $catByRouter = [];
 
-        $samples = CategoryTrafficSample::query()
-            ->select(['service_category_id', 'rx_bytes_delta', 'tx_bytes_delta', 'recorded_at'])
+        // Aggregate in SQL by hourly UTC bucket so 1 query serves category breakdown, router comparison, and work-hours analysis.
+        $driver = DB::connection()->getDriverName();
+        $hourExpr = match ($driver) {
+            'sqlite' => "strftime('%Y-%m-%d %H:00:00', recorded_at)",
+            'pgsql' => "to_char(recorded_at, 'YYYY-MM-DD HH24:00:00')",
+            default => "DATE_FORMAT(recorded_at, '%Y-%m-%d %H:00:00')",
+        };
+
+        $bucketedSamples = CategoryTrafficSample::query()
+            ->selectRaw("router_id, service_category_id, {$hourExpr} as hour_bucket, SUM(rx_bytes_delta + tx_bytes_delta) as total_bytes")
             ->whereIn('router_id', $routerIds)
             ->whereBetween('recorded_at', [$start, $end])
+            ->groupByRaw("router_id, service_category_id, {$hourExpr}")
             ->toBase()
             ->get();
 
-        foreach ($samples as $sample) {
-            $bytes = (int) $sample->rx_bytes_delta + (int) $sample->tx_bytes_delta;
+        $bucketTimeCache = [];
+        foreach ($bucketedSamples as $sample) {
+            $bytes = (int) $sample->total_bytes;
             if ($bytes <= 0) {
                 continue;
             }
-            $hour = (int) Carbon::parse((string) $sample->recorded_at, config('app.timezone', 'UTC'))->timezone($tz)->format('G');
-            $isWorkHour = $hour >= self::WORK_HOUR_START && $hour < self::WORK_HOUR_END;
-            $isNonWorkCat = isset($nonWorkLookup[$sample->service_category_id]);
+
+            $rid = (int) $sample->router_id;
+            $catId = (int) $sample->service_category_id;
+            $isNonWorkCat = isset($nonWorkLookup[$catId]);
+
+            $catTotals[$catId] = ($catTotals[$catId] ?? 0) + $bytes;
+            $catByRouter[$rid]['total'] = ($catByRouter[$rid]['total'] ?? 0) + $bytes;
+            if ($isNonWorkCat) {
+                $catByRouter[$rid]['non_work'] = ($catByRouter[$rid]['non_work'] ?? 0) + $bytes;
+            }
+
+            $bucketStr = (string) $sample->hour_bucket;
+            $bucketTime = $bucketTimeCache[$bucketStr] ??= Carbon::parse($bucketStr, $dbTz);
+            /** @var Router|null $router */
+            $router = $routersById->get($rid);
+            $isWorkHour = $router
+                ? $router->isWithinWorkHours($bucketTime)
+                : ((int) $bucketTime->copy()->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('G') >= self::WORK_HOUR_START
+                    && (int) $bucketTime->copy()->timezone(config('netwatch.timezone', 'Asia/Jakarta'))->format('G') < self::WORK_HOUR_END);
 
             if ($isWorkHour) {
                 $workTotalBytes += $bytes;
@@ -410,6 +421,25 @@ class ReportService
             }
         }
 
+        arsort($catTotals);
+        $grandBytes = max(1, array_sum($catTotals));
+        $categories = [];
+        foreach ($catTotals as $catId => $total) {
+            /** @var ServiceCategory|null $cat */
+            $cat = $categoryMeta->get($catId);
+            $slug = (string) ($cat?->slug ?? 'lainnya');
+            $categories[] = [
+                'id' => $catId,
+                'slug' => $slug,
+                'name' => $cat?->name ?? 'Lainnya',
+                'color' => $cat?->color ?? '#64748b',
+                'is_non_work' => in_array($slug, self::NON_WORK_SLUGS, true),
+                'total_bytes' => $total,
+                'total_formatted' => $this->calculator->formatBytes($total),
+                'percent' => round(($total / $grandBytes) * 100, 1),
+            ];
+        }
+
         $workHourRates = array_values(array_filter(
             array_map(fn (array $h) => $h['is_work_hour'] && $h['avg_rx_bps'] > 0 ? (int) $h['avg_rx_bps'] : null, $hourlyPattern)
         ));
@@ -420,20 +450,28 @@ class ReportService
         $workAvgDownBps = $workHourRates !== [] ? (int) round(array_sum($workHourRates) / count($workHourRates)) : 0;
         $offAvgDownBps = $offHourRates !== [] ? (int) round(array_sum($offHourRates) / count($offHourRates)) : 0;
 
+        $primaryRouter = $routers->first();
+        $workStartLabel = $primaryRouter?->work_hours_start ?: sprintf('%02d:00', self::WORK_HOUR_START);
+        $workEndLabel = $primaryRouter?->work_hours_end ?: sprintf('%02d:00', self::WORK_HOUR_END);
+
         return [
-            'work_hours_label' => sprintf('%02d:00 – %02d:00 WIB', self::WORK_HOUR_START, self::WORK_HOUR_END),
-            'work_hours_avg_down_formatted' => $this->calculator->formatRate($workAvgDownBps),
-            'off_hours_avg_down_formatted' => $this->calculator->formatRate($offAvgDownBps),
-            'work_hours_total_bytes' => $workTotalBytes,
-            'work_hours_total_formatted' => $this->calculator->formatBytes($workTotalBytes),
-            'work_hours_non_work_bytes' => $workNonWorkBytes,
-            'work_hours_non_work_formatted' => $this->calculator->formatBytes($workNonWorkBytes),
-            'work_hours_non_work_percent' => $workTotalBytes > 0 ? round(($workNonWorkBytes / $workTotalBytes) * 100, 1) : 0.0,
-            'off_hours_total_bytes' => $offTotalBytes,
-            'off_hours_total_formatted' => $this->calculator->formatBytes($offTotalBytes),
-            'off_hours_non_work_bytes' => $offNonWorkBytes,
-            'off_hours_non_work_formatted' => $this->calculator->formatBytes($offNonWorkBytes),
-            'off_hours_non_work_percent' => $offTotalBytes > 0 ? round(($offNonWorkBytes / $offTotalBytes) * 100, 1) : 0.0,
+            'categories' => $categories,
+            'by_router' => $catByRouter,
+            'work_hours' => [
+                'work_hours_label' => "{$workStartLabel} – {$workEndLabel} WIB",
+                'work_hours_avg_down_formatted' => $this->calculator->formatRate($workAvgDownBps),
+                'off_hours_avg_down_formatted' => $this->calculator->formatRate($offAvgDownBps),
+                'work_hours_total_bytes' => $workTotalBytes,
+                'work_hours_total_formatted' => $this->calculator->formatBytes($workTotalBytes),
+                'work_hours_non_work_bytes' => $workNonWorkBytes,
+                'work_hours_non_work_formatted' => $this->calculator->formatBytes($workNonWorkBytes),
+                'work_hours_non_work_percent' => $workTotalBytes > 0 ? round(($workNonWorkBytes / $workTotalBytes) * 100, 1) : 0.0,
+                'off_hours_total_bytes' => $offTotalBytes,
+                'off_hours_total_formatted' => $this->calculator->formatBytes($offTotalBytes),
+                'off_hours_non_work_bytes' => $offNonWorkBytes,
+                'off_hours_non_work_formatted' => $this->calculator->formatBytes($offNonWorkBytes),
+                'off_hours_non_work_percent' => $offTotalBytes > 0 ? round(($offNonWorkBytes / $offTotalBytes) * 100, 1) : 0.0,
+            ],
         ];
     }
 
@@ -514,9 +552,11 @@ class ReportService
             ->get();
 
         $routerTrafficTotals = [];
+        $activeByRouter = [];
         foreach ($allDeviceTotals as $row) {
             $rid = (int) $row->router_id;
             $routerTrafficTotals[$rid] = ($routerTrafficTotals[$rid] ?? 0) + (int) $row->rx_bytes + (int) $row->tx_bytes;
+            $activeByRouter[$rid] = ($activeByRouter[$rid] ?? 0) + 1;
         }
 
         // Entertainment & non-work domain bytes per device
@@ -737,6 +777,7 @@ class ReportService
             'top_users' => $topUsers,
             'policy_candidates' => array_slice($candidates, 0, 15),
             'active_devices_count' => $allDeviceTotals->count(),
+            'active_by_router' => $activeByRouter,
             'restricted_devices_count' => $restrictedCount,
             'dns_bypass_count' => $totalDnsBypass,
         ];
@@ -746,22 +787,20 @@ class ReportService
      * Build side-by-side SLA, utilization, and policy metrics per router.
      *
      * @param  Collection<int, Router>  $routers
-     * @param  Collection<int, ServiceCategory>  $categoryMeta
      * @param  array<int, array{total_download_bytes: int, total_upload_bytes: int, peak_rx_bps: int}>  $trafficByRouter
+     * @param  array<int, array{total: int, non_work: int}>  $catByRouter
+     * @param  array<int, int>  $activeDevByRouter
      * @return array<int, array<string, mixed>>
      */
     private function buildRouterComparison(
         Collection $routers,
-        Collection $categoryMeta,
         array $trafficByRouter,
+        array $catByRouter,
+        array $activeDevByRouter,
         Carbon $start,
         Carbon $end,
     ): array {
         $routerIds = $routers->pluck('id')->all();
-        $nonWorkCatIds = $categoryMeta
-            ->filter(fn (ServiceCategory $c) => in_array($c->slug, self::NON_WORK_SLUGS, true))
-            ->keys()
-            ->all();
 
         // ISP SLA per router
         $ispRows = IspLinkCheck::query()
@@ -771,33 +810,6 @@ class ReportService
             ->groupBy('router_id')
             ->get()
             ->keyBy('router_id');
-
-        // Category totals & non-work totals per router
-        $catRows = CategoryTrafficSample::query()
-            ->selectRaw('router_id, service_category_id, SUM(rx_bytes_delta + tx_bytes_delta) as total_bytes')
-            ->whereIn('router_id', $routerIds)
-            ->whereBetween('recorded_at', [$start, $end])
-            ->groupBy('router_id', 'service_category_id')
-            ->get();
-
-        $catByRouter = [];
-        $nwLookup = array_fill_keys($nonWorkCatIds, true);
-        foreach ($catRows as $cr) {
-            $rid = (int) $cr->router_id;
-            $bytes = (int) $cr->total_bytes;
-            $catByRouter[$rid]['total'] = ($catByRouter[$rid]['total'] ?? 0) + $bytes;
-            if (isset($nwLookup[$cr->service_category_id])) {
-                $catByRouter[$rid]['non_work'] = ($catByRouter[$rid]['non_work'] ?? 0) + $bytes;
-            }
-        }
-
-        // Active devices per router
-        $activeDevByRouter = DeviceTrafficSample::query()
-            ->selectRaw('router_id, COUNT(DISTINCT device_id) as cnt')
-            ->whereIn('router_id', $routerIds)
-            ->whereBetween('recorded_at', [$start, $end])
-            ->groupBy('router_id')
-            ->pluck('cnt', 'router_id');
 
         // Restricted devices per router
         $restrictedByRouter = Device::query()
@@ -1210,22 +1222,44 @@ class ReportService
     {
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
 
-        return match ($period) {
-            'weekly' => [
+        if ($period === 'weekly') {
+            return [
                 now()->timezone($tz)->subDays(6)->startOfDay()->utc(),
                 now()->timezone($tz)->endOfDay()->utc(),
                 'Mingguan (7 Hari Terakhir)',
-            ],
-            'custom' => [
-                $from ? Carbon::parse($from, $tz)->startOfDay()->utc() : now()->subHours(24)->utc(),
-                $to ? Carbon::parse($to, $tz)->endOfDay()->utc() : now()->timezone($tz)->endOfDay()->utc(),
-                'Rentang Kustom',
-            ],
-            default => [
-                now()->subHours(24)->utc(),
-                now()->timezone($tz)->endOfDay()->utc(),
-                'Harian (24 Jam Terakhir)',
-            ],
-        };
+            ];
+        }
+
+        if ($period === 'custom') {
+            $start = $this->parseSafeDate($from, $tz, false) ?? now()->subHours(24)->utc();
+            $end = $this->parseSafeDate($to, $tz, true) ?? now()->timezone($tz)->endOfDay()->utc();
+            if ($end->lt($start)) {
+                $end = $start->copy()->timezone($tz)->endOfDay()->utc();
+            }
+
+            return [$start, $end, 'Rentang Kustom'];
+        }
+
+        return [
+            now()->subHours(24)->utc(),
+            now()->timezone($tz)->endOfDay()->utc(),
+            'Harian (24 Jam Terakhir)',
+        ];
+    }
+
+    private function parseSafeDate(?string $raw, string $tz, bool $endOfDay): ?Carbon
+    {
+        $clean = trim((string) $raw);
+        if ($clean === '') {
+            return null;
+        }
+
+        try {
+            $parsed = Carbon::parse($clean, $tz);
+
+            return ($endOfDay ? $parsed->endOfDay() : $parsed->startOfDay())->utc();
+        } catch (Throwable) {
+            return null;
+        }
     }
 }

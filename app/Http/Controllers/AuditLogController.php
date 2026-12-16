@@ -11,6 +11,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
+use Throwable;
 
 class AuditLogController extends Controller
 {
@@ -81,8 +82,8 @@ class AuditLogController extends Controller
         $to = trim((string) $request->query('to', ''));
 
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
-        $fromUtc = preg_match('/^\d{4}-\d{2}-\d{2}$/', $from) ? Carbon::parse($from, $tz)->startOfDay()->utc() : null;
-        $toUtc = preg_match('/^\d{4}-\d{2}-\d{2}$/', $to) ? Carbon::parse($to, $tz)->endOfDay()->utc() : null;
+        $fromUtc = $this->parseSafeDate($from, $tz, false);
+        $toUtc = $this->parseSafeDate($to, $tz, true);
 
         return AuditLog::query()
             ->when($action !== '', fn ($q) => $q->where('action', $action))
@@ -90,5 +91,23 @@ class AuditLogController extends Controller
             ->when(in_array($result, ['success', 'failed'], true), fn ($q) => $q->where('result', $result))
             ->when($fromUtc !== null, fn ($q) => $q->where('created_at', '>=', $fromUtc))
             ->when($toUtc !== null, fn ($q) => $q->where('created_at', '<=', $toUtc));
+    }
+
+    private function parseSafeDate(string $value, string $tz, bool $endOfDay): ?Carbon
+    {
+        if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+            return null;
+        }
+
+        try {
+            $parsed = Carbon::createFromFormat('!Y-m-d', $value, $tz);
+            if (! $parsed || $parsed->format('Y-m-d') !== $value) {
+                return null;
+            }
+
+            return ($endOfDay ? $parsed->endOfDay() : $parsed->startOfDay())->utc();
+        } catch (Throwable) {
+            return null;
+        }
     }
 }

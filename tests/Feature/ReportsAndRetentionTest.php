@@ -8,13 +8,17 @@ use App\Models\DeviceTrafficSample;
 use App\Models\DnsBypassEvent;
 use App\Models\DomainActivity;
 use App\Models\IspLinkCheck;
+use App\Models\NotificationSetting;
 use App\Models\Router;
 use App\Models\ServiceCategory;
 use App\Models\TrafficAggregate;
 use App\Models\TrafficMetric;
 use App\Models\User;
 use App\Services\DataRetentionService;
+use App\Services\ReportService;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Http;
 
 use function Pest\Laravel\actingAs;
 
@@ -107,126 +111,132 @@ it('exports PDF and Excel reports for Admin and forbids Technician (FR-19, FR-20
 });
 
 it('builds detailed policy analytics, router comparison, top domains, and actionable candidates for decision making', function () {
-    $admin = User::factory()->admin()->create();
+    Carbon::setTestNow(Carbon::create(2026, 12, 16, 11, 0, 0, 'Asia/Jakarta'));
 
-    $r1 = Router::create([
-        'name' => 'MikroTik Cabang A',
-        'host' => '192.168.88.1',
-        'port' => 8728,
-        'wan_interface' => 'ether1',
-        'wan_capacity_mbps' => 100,
-        'status' => 'online',
-        'is_active' => true,
-    ]);
-    $r2 = Router::create([
-        'name' => 'MikroTik Cabang B',
-        'host' => '192.168.88.2',
-        'port' => 8728,
-        'wan_interface' => 'ether1',
-        'wan_capacity_mbps' => 150,
-        'status' => 'online',
-        'is_active' => true,
-    ]);
+    try {
+        $admin = User::factory()->admin()->create();
 
-    $catGame = ServiceCategory::create(['slug' => 'game-online', 'name' => 'Game Online', 'color' => '#ef4444', 'domain_patterns' => ['*.tiktok.com'], 'is_active' => true]);
-    $catWork = ServiceCategory::create(['slug' => 'lainnya', 'name' => 'Lainnya / Kerja', 'color' => '#10b981', 'domain_patterns' => [], 'is_active' => true]);
+        $r1 = Router::create([
+            'name' => 'MikroTik Cabang A',
+            'host' => '192.168.88.1',
+            'port' => 8728,
+            'wan_interface' => 'ether1',
+            'wan_capacity_mbps' => 100,
+            'status' => 'online',
+            'is_active' => true,
+        ]);
+        $r2 = Router::create([
+            'name' => 'MikroTik Cabang B',
+            'host' => '192.168.88.2',
+            'port' => 8728,
+            'wan_interface' => 'ether1',
+            'wan_capacity_mbps' => 150,
+            'status' => 'online',
+            'is_active' => true,
+        ]);
 
-    $heavyGamer = Device::create([
-        'router_id' => $r1->id,
-        'ip_address' => '192.168.88.55',
-        'hostname' => 'PC-GAMER',
-        'is_online' => true,
-        'access_profile' => Device::PROFILE_NORMAL,
-    ]);
+        $catGame = ServiceCategory::create(['slug' => 'game-online', 'name' => 'Game Online', 'color' => '#ef4444', 'domain_patterns' => ['*.tiktok.com'], 'is_active' => true]);
+        $catWork = ServiceCategory::create(['slug' => 'lainnya', 'name' => 'Lainnya / Kerja', 'color' => '#10b981', 'domain_patterns' => [], 'is_active' => true]);
 
-    $workTime = now()->timezone('Asia/Jakarta')->setTime(10, 30)->utc();
+        $heavyGamer = Device::create([
+            'router_id' => $r1->id,
+            'ip_address' => '192.168.88.55',
+            'hostname' => 'PC-GAMER',
+            'is_online' => true,
+            'access_profile' => Device::PROFILE_NORMAL,
+        ]);
 
-    TrafficMetric::create([
-        'router_id' => $r1->id,
-        'interface_name' => 'ether1',
-        'rx_bytes_counter' => 50_000_000,
-        'tx_bytes_counter' => 10_000_000,
-        'rx_bps' => 85_000_000,
-        'tx_bps' => 15_000_000,
-        'recorded_at' => $workTime,
-    ]);
+        $workTime = now()->timezone('Asia/Jakarta')->setTime(10, 30)->utc();
 
-    DeviceTrafficSample::create([
-        'router_id' => $r1->id,
-        'device_id' => $heavyGamer->id,
-        'rx_bytes_delta' => 300_000_000,
-        'tx_bytes_delta' => 20_000_000,
-        'rx_bps' => 20_000_000,
-        'tx_bps' => 2_000_000,
-        'recorded_at' => $workTime,
-    ]);
+        TrafficMetric::create([
+            'router_id' => $r1->id,
+            'interface_name' => 'ether1',
+            'rx_bytes_counter' => 50_000_000,
+            'tx_bytes_counter' => 10_000_000,
+            'rx_bps' => 85_000_000,
+            'tx_bps' => 15_000_000,
+            'recorded_at' => $workTime,
+        ]);
 
-    CategoryTrafficSample::create([
-        'router_id' => $r1->id,
-        'service_category_id' => $catGame->id,
-        'rx_bytes_delta' => 250_000_000,
-        'tx_bytes_delta' => 10_000_000,
-        'recorded_at' => $workTime,
-    ]);
-    CategoryTrafficSample::create([
-        'router_id' => $r1->id,
-        'service_category_id' => $catWork->id,
-        'rx_bytes_delta' => 60_000_000,
-        'tx_bytes_delta' => 10_000_000,
-        'recorded_at' => $workTime,
-    ]);
+        DeviceTrafficSample::create([
+            'router_id' => $r1->id,
+            'device_id' => $heavyGamer->id,
+            'rx_bytes_delta' => 300_000_000,
+            'tx_bytes_delta' => 20_000_000,
+            'rx_bps' => 20_000_000,
+            'tx_bps' => 2_000_000,
+            'recorded_at' => $workTime,
+        ]);
 
-    DomainActivity::create([
-        'router_id' => $r1->id,
-        'device_id' => $heavyGamer->id,
-        'service_category_id' => $catGame->id,
-        'domain' => 'play.mobilelegends.com',
-        'rx_bytes' => 250_000_000,
-        'tx_bytes' => 10_000_000,
-        'started_at' => $workTime->copy()->subMinutes(15),
-        'last_seen_at' => $workTime,
-        'status' => 'active',
-    ]);
+        CategoryTrafficSample::create([
+            'router_id' => $r1->id,
+            'service_category_id' => $catGame->id,
+            'rx_bytes_delta' => 250_000_000,
+            'tx_bytes_delta' => 10_000_000,
+            'recorded_at' => $workTime,
+        ]);
+        CategoryTrafficSample::create([
+            'router_id' => $r1->id,
+            'service_category_id' => $catWork->id,
+            'rx_bytes_delta' => 60_000_000,
+            'tx_bytes_delta' => 10_000_000,
+            'recorded_at' => $workTime,
+        ]);
 
-    DnsBypassEvent::create([
-        'router_id' => $r1->id,
-        'device_id' => $heavyGamer->id,
-        'source_ip' => '192.168.88.55',
-        'bypass_type' => DnsBypassEvent::TYPE_DOT,
-        'target_info' => '8.8.8.8:853',
-        'hit_count' => 12,
-        'first_detected_at' => $workTime->copy()->subMinutes(10),
-        'last_detected_at' => $workTime,
-    ]);
+        DomainActivity::create([
+            'router_id' => $r1->id,
+            'device_id' => $heavyGamer->id,
+            'service_category_id' => $catGame->id,
+            'domain' => 'play.mobilelegends.com',
+            'rx_bytes' => 250_000_000,
+            'tx_bytes' => 10_000_000,
+            'started_at' => $workTime->copy()->subMinutes(15),
+            'last_seen_at' => $workTime,
+            'status' => 'active',
+        ]);
 
-    IspLinkCheck::create([
-        'router_id' => $r1->id,
-        'target' => '8.8.8.8',
-        'status' => 'up',
-        'latency_ms' => 18.5,
-        'packet_loss_percent' => 0,
-        'checked_at' => $workTime,
-    ]);
+        DnsBypassEvent::create([
+            'router_id' => $r1->id,
+            'device_id' => $heavyGamer->id,
+            'source_ip' => '192.168.88.55',
+            'bypass_type' => DnsBypassEvent::TYPE_DOT,
+            'target_info' => '8.8.8.8:853',
+            'hit_count' => 12,
+            'first_detected_at' => $workTime->copy()->subMinutes(10),
+            'last_detected_at' => $workTime,
+        ]);
 
-    $report = actingAs($admin)->get('/reports?period=daily')->assertOk()->inertiaProps('report');
+        IspLinkCheck::create([
+            'router_id' => $r1->id,
+            'target' => '8.8.8.8',
+            'status' => 'up',
+            'latency_ms' => 18.5,
+            'packet_loss_percent' => 0,
+            'checked_at' => $workTime,
+        ]);
 
-    expect($report['summary']['non_work_percent'])->toBeGreaterThan(70.0);
-    expect($report['summary']['dns_bypass_count'])->toBe(12);
-    expect($report['work_hours_analysis']['work_hours_non_work_percent'])->toBeGreaterThan(70.0);
-    expect($report['router_comparison'])->toHaveCount(2);
-    expect($report['policy_recommendations'])->not->toBeEmpty();
+        $report = actingAs($admin)->get('/reports?period=daily')->assertOk()->inertiaProps('report');
 
-    expect($report['top_domains'][0]['domain'])->toBe('play.mobilelegends.com');
-    expect($report['top_domains'][0]['policy_hint'])->toBe('Kandidat Blokir (Pola A/B)');
+        expect($report['summary']['non_work_percent'])->toBeGreaterThan(70.0);
+        expect($report['summary']['dns_bypass_count'])->toBe(12);
+        expect($report['work_hours_analysis']['work_hours_non_work_percent'])->toBeGreaterThan(70.0);
+        expect($report['router_comparison'])->toHaveCount(2);
+        expect($report['policy_recommendations'])->not->toBeEmpty();
 
-    expect($report['policy_candidates'])->toHaveCount(1);
-    expect($report['policy_candidates'][0]['ip_address'])->toBe('192.168.88.55');
-    expect($report['policy_candidates'][0]['recommendation_code'])->toBe(Device::PROFILE_ONLY_CHAT_GOOGLE);
-    expect($report['policy_candidates'][0]['dns_bypass_hits'])->toBe(12);
+        expect($report['top_domains'][0]['domain'])->toBe('play.mobilelegends.com');
+        expect($report['top_domains'][0]['policy_hint'])->toBe('Kandidat Blokir (Pola A/B)');
 
-    // Ensure full enriched report exports cleanly to PDF and Excel.
-    actingAs($admin)->get('/reports/export/pdf?period=daily')->assertOk();
-    actingAs($admin)->get('/reports/export/excel?period=daily')->assertOk();
+        expect($report['policy_candidates'])->toHaveCount(1);
+        expect($report['policy_candidates'][0]['ip_address'])->toBe('192.168.88.55');
+        expect($report['policy_candidates'][0]['recommendation_code'])->toBe(Device::PROFILE_ONLY_CHAT_GOOGLE);
+        expect($report['policy_candidates'][0]['dns_bypass_hits'])->toBe(12);
+
+        // Ensure full enriched report exports cleanly to PDF and Excel.
+        actingAs($admin)->get('/reports/export/pdf?period=daily')->assertOk();
+        actingAs($admin)->get('/reports/export/excel?period=daily')->assertOk();
+    } finally {
+        Carbon::setTestNow();
+    }
 });
 
 it('filters audit logs by WIB timezone boundaries, prunes old bypass/alert records, and switches ISP chart targets', function () {
@@ -304,4 +314,89 @@ it('filters audit logs by WIB timezone boundaries, prunes old bypass/alert recor
         ->inertiaProps();
     expect($ispProps['selectedChartTarget'])->toBe('1.1.1.1');
     expect($ispProps['chart']['latency'])->toBe([11.5]);
+
+    // Unchecked target (8.8.8.8) reports null uptime instead of a misleading 0%.
+    $targetsByIp = collect($ispProps['targets'])->keyBy('target');
+    expect($targetsByIp->get('8.8.8.8')['uptime_24h_percent'])->toBeNull();
+    expect($targetsByIp->get('1.1.1.1')['uptime_24h_percent'])->toBe(100);
+});
+
+it('handles malformed filter dates safely, respects router work-hours schedule, and sends deduplicated scheduled Telegram reports', function () {
+    $admin = User::factory()->admin()->create();
+
+    $router = Router::create([
+        'name' => 'MikroTik 236',
+        'host' => '172.31.253.236',
+        'port' => 8728,
+        'wan_interface' => 'ether1',
+        'wan_capacity_mbps' => 100,
+        'work_hours_start' => '09:00',
+        'work_hours_end' => '16:00',
+        'work_hours_days' => [1, 2, 3, 4, 5],
+        'status' => 'online',
+        'is_active' => true,
+    ]);
+
+    $catSosmed = ServiceCategory::create([
+        'slug' => 'sosmed',
+        'name' => 'Media Sosial',
+        'color' => '#f59e0b',
+        'domain_patterns' => ['*.tiktok.com'],
+        'is_active' => true,
+    ]);
+
+    // Saturday 10:00 WIB (outside Mon-Fri schedule) vs Monday 10:00 WIB (inside 09:00-16:00 Mon-Fri).
+    $sat10 = Carbon::create(2026, 12, 12, 10, 0, 0, 'Asia/Jakarta')->utc();
+    $mon10 = Carbon::create(2026, 12, 14, 10, 0, 0, 'Asia/Jakarta')->utc();
+
+    CategoryTrafficSample::create([
+        'router_id' => $router->id,
+        'service_category_id' => $catSosmed->id,
+        'rx_bytes_delta' => 50_000_000,
+        'tx_bytes_delta' => 0,
+        'recorded_at' => $sat10,
+    ]);
+    CategoryTrafficSample::create([
+        'router_id' => $router->id,
+        'service_category_id' => $catSosmed->id,
+        'rx_bytes_delta' => 20_000_000,
+        'tx_bytes_delta' => 0,
+        'recorded_at' => $mon10,
+    ]);
+
+    $report = app(ReportService::class)->build($router, 'custom', '2026-12-12', '2026-12-15');
+    expect($report['work_hours_analysis']['work_hours_label'])->toBe('09:00 – 16:00 WIB');
+    expect($report['work_hours_analysis']['work_hours_non_work_bytes'])->toBe(20_000_000);
+    expect($report['work_hours_analysis']['off_hours_non_work_bytes'])->toBe(50_000_000);
+
+    // Malformed query dates must not throw HTTP 500 on /reports or /audit-logs.
+    actingAs($admin)->get('/reports?period=custom&from=not-a-date&to=9999-99-99')->assertOk();
+    actingAs($admin)->get('/audit-logs?from=2026-99-99&to=2026-02-31')->assertOk();
+
+    // Scheduled Telegram report command sends daily + weekly on Monday 08:00 WIB and deduplicates repeated runs.
+    Http::fake([
+        'api.telegram.org/*' => Http::response(['ok' => true, 'result' => ['message_id' => 1]], 200),
+    ]);
+    NotificationSetting::create([
+        'router_id' => $router->id,
+        'telegram_bot_token' => '123456:TEST-TOKEN',
+        'telegram_chat_id' => '-100111222',
+        'telegram_enabled' => true,
+        'daily_report_enabled' => true,
+        'daily_report_time' => '08:00',
+        'weekly_report_enabled' => true,
+        'weekly_report_day' => 1,
+    ]);
+
+    Carbon::setTestNow(Carbon::create(2026, 12, 14, 8, 5, 0, 'Asia/Jakarta'));
+    try {
+        Artisan::call('netwatch:send-scheduled-report');
+        Http::assertSentCount(2);
+
+        // Running again within the same day/week must send 0 duplicates.
+        Artisan::call('netwatch:send-scheduled-report');
+        Http::assertSentCount(2);
+    } finally {
+        Carbon::setTestNow();
+    }
 });

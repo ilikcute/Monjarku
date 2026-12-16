@@ -264,8 +264,8 @@ class RouterSettingController extends Controller
             'technician_max_block_minutes' => ['required', 'integer', 'min:5', 'max:1440'],
             'raw_retention_days' => ['required', 'integer', 'min:7', 'max:365'],
             'aggregate_retention_months' => ['required', 'integer', 'min:1', 'max:60'],
-            'work_hours_start' => ['nullable', 'regex:/^\d{2}:\d{2}$/'],
-            'work_hours_end' => ['nullable', 'regex:/^\d{2}:\d{2}$/'],
+            'work_hours_start' => ['nullable', 'regex:/^([01]\d|2[0-3]):[0-5]\d$/'],
+            'work_hours_end' => ['nullable', 'regex:/^([01]\d|2[0-3]):[0-5]\d$/'],
             'work_hours_days' => ['nullable', 'array'],
             'work_hours_days.*' => ['integer', 'min:1', 'max:7'],
         ]);

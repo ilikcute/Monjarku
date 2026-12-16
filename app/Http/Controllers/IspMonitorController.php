@@ -63,7 +63,7 @@ class IspMonitorController extends Controller
                 $latest = $latestByKey->get($key);
                 $stats = $uptimeByKey->get($key);
 
-                $total = max(1, (int) ($stats->total ?? 0));
+                $total = (int) ($stats->total ?? 0);
                 $upCount = (int) ($stats->up_count ?? 0);
 
                 $targets[] = [
@@ -74,7 +74,7 @@ class IspMonitorController extends Controller
                     'latency_ms' => $latest?->latency_ms,
                     'packet_loss_percent' => $latest?->packet_loss_percent ?? 0,
                     'consecutive_failures' => $latest?->consecutive_failures ?? 0,
-                    'uptime_24h_percent' => round(($upCount / $total) * 100, 2),
+                    'uptime_24h_percent' => $total > 0 ? round(($upCount / $total) * 100, 2) : null,
                     'checked_at' => $latest?->checked_at?->timezone($tz)->format('H:i:s, d M Y') ?? '-',
                 ];
             }
