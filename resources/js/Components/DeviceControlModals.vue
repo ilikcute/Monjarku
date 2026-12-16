@@ -162,8 +162,20 @@ function submitProfile() {
                 <span>Perangkat ini berada dalam <strong>Daftar Proteksi</strong> (gateway/server/perangkat IT) sehingga tidak dapat dilimit atau diblokir.</span>
             </div>
 
-            <!-- Limit Form -->
-            <form v-else-if="mode === 'limit'" class="space-y-4" @submit.prevent="submitLimit">
+            <template v-else>
+                <div
+                    v-if="device.simple_queue_group"
+                    class="mb-4 flex items-start gap-2.5 rounded-lg border border-purple-200 bg-purple-50 p-3 text-xs text-purple-900 dark:border-purple-800/80 dark:bg-purple-950/50 dark:text-purple-200"
+                >
+                    <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-purple-600 dark:text-purple-400" />
+                    <span>
+                        Perhatian: Perangkat ini terdaftar di Simple Queue MikroTik <strong>{{ device.simple_queue_group }}</strong>.
+                        Pastikan pembatasan memang diperlukan agar tidak mengganggu perangkat VIP / prioritas.
+                    </span>
+                </div>
+
+                <!-- Limit Form -->
+                <form v-if="mode === 'limit'" class="space-y-4" @submit.prevent="submitLimit">
                 <div class="grid grid-cols-2 gap-3">
                     <div>
                         <label class="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Batas Upload</label>
@@ -387,6 +399,7 @@ function submitProfile() {
                     </button>
                 </div>
             </form>
+            </template>
         </div>
     </div>
 </template>

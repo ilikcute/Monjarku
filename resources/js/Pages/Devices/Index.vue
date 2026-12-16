@@ -6,7 +6,7 @@ import DeviceControlModals from '@/Components/DeviceControlModals.vue';
 import Pagination from '@/Components/Pagination.vue';
 import SortableTh from '@/Components/SortableTh.vue';
 import { useTableSort } from '@/composables/useTableSort';
-import { Ban, CheckCircle, Eye, Gauge, Pencil, Search, Shield, ShieldAlert, SlidersHorizontal, Trash2, X } from 'lucide-vue-next';
+import { Ban, CheckCircle, Eye, Gauge, Layers, Pencil, Search, Shield, ShieldAlert, SlidersHorizontal, Trash2, X } from 'lucide-vue-next';
 
 const props = defineProps({
     devices: { type: Object, required: true },
@@ -52,6 +52,18 @@ const devicesSort = useTableSort(() => props.devices.data, {
     },
 });
 const sortedDevices = devicesSort.sortedRows;
+
+function queueGroupBadgeClass(groupName) {
+    const lower = String(groupName || '').toLowerCase();
+    if (lower.includes('vip') || lower.includes('manager') || lower.includes('server') || lower.includes('prioritas')) {
+        return 'border border-purple-200 bg-purple-50 text-purple-800 dark:border-purple-800/80 dark:bg-purple-950/60 dark:text-purple-200';
+    }
+    return 'border border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800/80 dark:bg-sky-950/60 dark:text-sky-200';
+}
+
+function isNetWatchManagedQueue(device) {
+    return !device.queue_name || String(device.queue_name).toLowerCase().startsWith('netwatch-');
+}
 
 function applyFilters() {
     devicesSort.resetSort();
@@ -116,7 +128,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <input
                         v-model="search"
                         type="text"
-                        placeholder="Cari IP, MAC address, hostname, atau label perangkat..."
+                        placeholder="Cari IP, MAC, hostname, label, atau Simple Queue (misal: VIP)..."
                         class="w-full rounded-lg border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm dark:border-slate-700 dark:bg-slate-800"
                     />
                 </div>
@@ -129,6 +141,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <option value="online">Online</option>
                     <option value="offline">Offline</option>
                     <option value="limited">Dilimit</option>
+                    <option value="queued_group">Terdaftar di Simple Queue (VIP / Prioritas)</option>
                     <option value="restricted">Profil Akses Dibatasi (Pola A/B)</option>
                     <option value="block_game_sosmed">Pola A: Blokir Game &amp; Sosmed</option>
                     <option value="only_chat_google">Pola B: Hanya WA, Telegram &amp; Google</option>
@@ -185,7 +198,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                             title="Perangkat dilindungi (tidak bisa diblokir/dilimit)"
                                         />
                                     </div>
-                                    <div class="text-xs text-slate-500 dark:text-slate-400">Hostname: {{ d.hostname }}</div>
+                                    <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                                        <span>Hostname: {{ d.hostname }}</span>
+                                        <span
+                                            v-if="d.simple_queue_group"
+                                            :class="['inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold', queueGroupBadgeClass(d.simple_queue_group)]"
+                                            :title="`Terdaftar di Simple Queue MikroTik: ${d.simple_queue_group}`"
+                                        >
+                                            <Layers class="h-3 w-3 shrink-0" /> {{ d.simple_queue_group }}
+                                        </span>
+                                    </div>
                                 </td>
                                 <td class="px-4 py-3 font-mono text-xs">
                                     <div class="font-semibold text-slate-800 dark:text-slate-200">{{ d.ip_address }}</div>
@@ -243,12 +265,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                             <div v-if="d.access_profile_reason" class="text-[11px] text-slate-400">{{ d.access_profile_reason }}</div>
                                         </div>
 
+                                        <div v-if="d.simple_queue_group" class="flex items-center gap-1">
+                                            <span
+                                                :class="['inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold', queueGroupBadgeClass(d.simple_queue_group)]"
+                                                title="Grup Simple Queue aktif di MikroTik"
+                                            >
+                                                <Layers class="h-3 w-3 shrink-0" /> {{ d.simple_queue_group }}
+                                            </span>
+                                        </div>
+
                                         <div v-if="d.bandwidth_limit_down" class="flex items-center gap-1.5">
                                             <span class="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
                                                 ↑{{ d.bandwidth_limit_up }} / ↓{{ d.bandwidth_limit_down }}
                                             </span>
                                             <button
-                                                v-if="isAdmin"
+                                                v-if="isAdmin && isNetWatchManagedQueue(d)"
                                                 type="button"
                                                 class="text-slate-400 hover:text-rose-600"
                                                 title="Hapus limit"
@@ -259,7 +290,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                         </div>
 
                                         <span
-                                            v-if="!d.is_blocked && (!d.access_profile || d.access_profile === 'normal') && !d.bandwidth_limit_down"
+                                            v-if="!d.is_blocked && (!d.access_profile || d.access_profile === 'normal') && !d.bandwidth_limit_down && !d.simple_queue_group"
                                             class="text-slate-400"
                                         >
                                             Tanpa batas

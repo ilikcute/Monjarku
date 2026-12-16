@@ -86,6 +86,10 @@ class RouterControlService
             throw new DomainException('Hanya Administrator yang diizinkan menghapus batas bandwidth.');
         }
 
+        if ($device->queue_name && ! str_starts_with(strtolower($device->queue_name), 'netwatch-')) {
+            throw new DomainException("Queue \"{$device->queue_name}\" dibuat manual di MikroTik. Ubah atau hapus langsung di Winbox agar grup VIP/prioritas tidak ikut terhapus.");
+        }
+
         $before = [
             'bandwidth_limit_up' => $device->bandwidth_limit_up,
             'bandwidth_limit_down' => $device->bandwidth_limit_down,

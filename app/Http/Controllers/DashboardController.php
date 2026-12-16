@@ -12,8 +12,10 @@ use App\Models\TrafficMetric;
 use App\Services\ActiveRouterResolver;
 use App\Services\BandwidthCalculator;
 use App\Services\TrafficWindowService;
+use DateTimeInterface;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -115,9 +117,8 @@ class DashboardController extends Controller
         $tz = config('netwatch.timezone', 'Asia/Jakarta');
         $isMulti = $routers->count() > 1;
         $routerIds = $routers->pluck('id')->all();
-        $routersById = $routers->keyBy('id');
+        $snapshots = $this->loadLatestRouterSnapshots($routers, $routerIds);
 
-        // Build simultaneous overview card for each router.
         $routersOverview = [];
         $totalWanRxBps = 0;
         $totalWanTxBps = 0;
@@ -127,6 +128,147 @@ class DashboardController extends Controller
         $anyIspDown = false;
         $interfaceOptions = [];
 
+        foreach ($routers as $router) {
+            $card = $this->buildRouterOverviewCard($router, $isMulti, $range, $routerInterfaces, $tz, $snapshots, $interfaceOptions);
+            $routersOverview[] = $card['overview'];
+            $totalWanRxBps += (int) $card['wan_rx_bps'];
+            $totalWanTxBps += (int) $card['wan_tx_bps'];
+            $totalWanCapacityMbps += (int) $card['wan_capacity_mbps'];
+            $anyRouterOffline = $anyRouterOffline || (bool) $card['is_offline'];
+            $anyIspDown = $anyIspDown || (bool) $card['is_isp_down'];
+            array_push($allIspTargets, ...$card['isp_targets']);
+        }
+
+        /** @var Router $primaryRouter */
+        $primaryRouter = $routers->first();
+        $wanUtilPercent = round((max($totalWanRxBps, $totalWanTxBps) / (max(1, $totalWanCapacityMbps) * 1_000_000)) * 100, 1);
+        $avgLatency = collect($allIspTargets)->whereNotNull('latency_ms')->avg('latency_ms');
+        [$healthStatus, $healthHeadline] = $this->resolveHealthBanner(
+            $routers,
+            $isMulti,
+            $anyRouterOffline,
+            $anyIspDown,
+            $wanUtilPercent,
+            (int) $routers->max('cpu_load'),
+        );
+
+        [$selectedOption, $chartRouter] = $this->resolveSelectedInterfaceOption($routers, $interfaceOptions, $requestedInterface, $primaryRouter);
+
+        return [
+            'is_multi_mode' => $isMulti,
+            'routers_overview' => $routersOverview,
+            'router' => $this->buildRouterSummaryPayload($routers, $primaryRouter, $isMulti, $anyRouterOffline, $totalWanCapacityMbps, $tz),
+            'health' => [
+                'status' => $healthStatus,
+                'headline' => $healthHeadline,
+            ],
+            'wan' => [
+                'rx_bps' => $totalWanRxBps,
+                'tx_bps' => $totalWanTxBps,
+                'rx_formatted' => $this->calculator->formatRate($totalWanRxBps),
+                'tx_formatted' => $this->calculator->formatRate($totalWanTxBps),
+                'utilization_percent' => $wanUtilPercent,
+            ],
+            'isp' => [
+                'status' => $anyIspDown ? 'down' : 'up',
+                'latency_ms' => $avgLatency !== null ? round((float) $avgLatency, 1) : null,
+                'targets' => $allIspTargets,
+            ],
+            'devices' => [
+                'online' => (int) $snapshots['device_counts']->sum('online'),
+                'total' => (int) $snapshots['device_counts']->sum('total'),
+                'blocked' => (int) $snapshots['device_counts']->sum('blocked'),
+                'dns_bypass_24h' => (int) $snapshots['dns_bypass']->sum(),
+            ],
+            'interfaces' => array_values($interfaceOptions),
+            'active_interface' => $selectedOption['value'],
+            'range' => $range,
+            'chart' => $this->buildTrafficSeries($chartRouter, $selectedOption['interface'], $range),
+            'top_users' => $this->buildTopUsersPayload($routerIds),
+            'recent_alerts' => $this->buildRecentAlertsPayload($routerIds, $tz),
+        ];
+    }
+
+    /**
+     * Build the aggregated or single-router summary block for the dashboard header & KPIs.
+     *
+     * @param  Collection<int, Router>  $routers
+     * @return array<string, mixed>
+     */
+    private function buildRouterSummaryPayload(
+        Collection $routers,
+        Router $primaryRouter,
+        bool $isMulti,
+        bool $anyRouterOffline,
+        int $totalWanCapacityMbps,
+        string $tz,
+    ): array {
+        $totalMemUsed = (int) $routers->sum('memory_used_mb');
+        $totalMemCap = (int) $routers->sum('memory_total_mb');
+        $onlineRouters = $routers->where('status', 'online')->count();
+        $latestPolledAt = $routers->max('last_polled_at');
+        $lastPolledFormatted = $latestPolledAt instanceof DateTimeInterface
+            ? Carbon::instance($latestPolledAt)->timezone($tz)->format('H:i:s, d M Y')
+            : null;
+
+        return [
+            'id' => $isMulti ? null : $primaryRouter->id,
+            'name' => $isMulti ? "Semua MikroTik ({$routers->count()} Router)" : $primaryRouter->name,
+            'host' => $isMulti ? "{$onlineRouters}/{$routers->count()} Online" : $primaryRouter->host,
+            'status' => $anyRouterOffline ? 'offline' : $primaryRouter->status,
+            'cpu_load' => $isMulti ? (int) round($routers->avg('cpu_load')) : $primaryRouter->cpu_load,
+            'memory_used_mb' => $totalMemUsed,
+            'memory_total_mb' => $totalMemCap,
+            'memory_percent' => $totalMemCap > 0 ? round(($totalMemUsed / $totalMemCap) * 100, 1) : 0,
+            'uptime' => $isMulti ? "{$onlineRouters} aktif" : ($primaryRouter->uptime ?? '-'),
+            'routeros_version' => $isMulti ? 'Multi-Router' : ($primaryRouter->routeros_version ?? '-'),
+            'wan_interface' => $isMulti ? 'Total Semua WAN' : $primaryRouter->wan_interface,
+            'wan_capacity_mbps' => $totalWanCapacityMbps,
+            'last_polled_at' => $lastPolledFormatted,
+            'last_error' => $primaryRouter->last_error,
+            'technician_max_block_minutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
+        ];
+    }
+
+    /**
+     * Resolve the active chart interface option and its owning router.
+     *
+     * @param  Collection<int, Router>  $routers
+     * @param  array<string, array<string, mixed>>  $interfaceOptions
+     * @return array{0: array<string, mixed>, 1: Router}
+     */
+    private function resolveSelectedInterfaceOption(
+        Collection $routers,
+        array $interfaceOptions,
+        ?string $requestedInterface,
+        Router $primaryRouter,
+    ): array {
+        $defaultOption = reset($interfaceOptions) ?: [
+            'value' => $primaryRouter->primaryWanInterface(),
+            'label' => $primaryRouter->primaryWanInterface(),
+            'router_id' => $primaryRouter->id,
+            'interface' => $primaryRouter->primaryWanInterface(),
+        ];
+
+        $selectedOption = ($requestedInterface && isset($interfaceOptions[$requestedInterface]))
+            ? $interfaceOptions[$requestedInterface]
+            : $defaultOption;
+
+        /** @var Router $chartRouter */
+        $chartRouter = $routers->firstWhere('id', $selectedOption['router_id']) ?? $primaryRouter;
+
+        return [$selectedOption, $chartRouter];
+    }
+
+    /**
+     * Batch-load device counts, 24h DNS bypass totals, latest WAN metrics, and latest ISP checks across routers.
+     *
+     * @param  Collection<int, Router>  $routers
+     * @param  array<int, int>  $routerIds
+     * @return array<string, mixed>
+     */
+    private function loadLatestRouterSnapshots(Collection $routers, array $routerIds): array
+    {
         $deviceCounts = Device::query()
             ->selectRaw('router_id, COUNT(*) as total, SUM(CASE WHEN is_online = 1 THEN 1 ELSE 0 END) as online, SUM(CASE WHEN is_blocked = 1 THEN 1 ELSE 0 END) as blocked')
             ->whereIn('router_id', $routerIds)
@@ -137,11 +279,10 @@ class DashboardController extends Controller
         $dnsBypassByRouter = DnsBypassEvent::query()
             ->selectRaw('router_id, COUNT(*) as cnt')
             ->whereIn('router_id', $routerIds)
-            ->where('last_detected_at', '>=', now()->subDay())
+            ->where('last_detected_at', '>=', Carbon::now()->subDay())
             ->groupBy('router_id')
             ->pluck('cnt', 'router_id');
 
-        // Batch-load latest WAN traffic & ISP ping rows across all routers to eliminate per-interface/target N+1 queries.
         $allWanIfaces = $routers->flatMap(fn (Router $r) => $r->wanInterfaces())->unique()->values()->all();
         $latestMetricIds = $allWanIfaces !== []
             ? TrafficMetric::query()
@@ -151,12 +292,12 @@ class DashboardController extends Controller
                 ->groupBy('router_id', 'interface_name')
                 ->pluck('max_id')
             : collect();
-        $latestMetricsByKey = $latestMetricIds->isNotEmpty()
+        /** @var Collection<int, TrafficMetric> $latestMetricRows */
+        $latestMetricRows = $latestMetricIds->isNotEmpty()
             ? TrafficMetric::query()
                 ->select(['router_id', 'interface_name', 'rx_bps', 'tx_bps'])
                 ->whereIn('id', $latestMetricIds)
                 ->get()
-                ->keyBy(fn (TrafficMetric $m) => "{$m->router_id}|{$m->interface_name}")
             : collect();
 
         $allTargetsList = $routers->flatMap(fn (Router $r) => $r->isp_ping_targets ?: ['8.8.8.8'])->unique()->values()->all();
@@ -166,118 +307,133 @@ class DashboardController extends Controller
             ->whereIn('target', $allTargetsList)
             ->groupBy('router_id', 'target')
             ->pluck('max_id');
-        $latestIspByKey = $latestIspIds->isNotEmpty()
+        /** @var Collection<int, IspLinkCheck> $latestIspRows */
+        $latestIspRows = $latestIspIds->isNotEmpty()
             ? IspLinkCheck::query()
                 ->whereIn('id', $latestIspIds)
                 ->get()
-                ->keyBy(fn (IspLinkCheck $c) => "{$c->router_id}|{$c->target}")
             : collect();
 
-        foreach ($routers as $router) {
-            $wanInterfaces = $router->wanInterfaces();
-            $monitored = array_values(array_unique(array_merge(
-                $wanInterfaces,
-                array_filter($router->monitored_interfaces ?: [], fn (string $i) => ! str_contains($i, ','))
-            )));
+        return [
+            'device_counts' => $deviceCounts,
+            'dns_bypass' => $dnsBypassByRouter,
+            'latest_metrics' => $latestMetricRows->keyBy(fn (TrafficMetric $m) => "{$m->router_id}|{$m->interface_name}"),
+            'latest_isp' => $latestIspRows->keyBy(fn (IspLinkCheck $c) => "{$c->router_id}|{$c->target}"),
+        ];
+    }
 
-            $routerIfaceOptions = [];
-            if (count($wanInterfaces) > 1) {
-                $routerIfaceOptions[] = [
+    /**
+     * Build a single router's overview card payload and collect its WAN/ISP metrics & interface options.
+     *
+     * @param  array<int, string>  $routerInterfaces
+     * @param  array<string, mixed>  $snapshots
+     * @param  array<string, array<string, mixed>>  $interfaceOptions
+     * @return array<string, mixed>
+     */
+    private function buildRouterOverviewCard(
+        Router $router,
+        bool $isMulti,
+        string $range,
+        array $routerInterfaces,
+        string $tz,
+        array $snapshots,
+        array &$interfaceOptions,
+    ): array {
+        $wanInterfaces = $router->wanInterfaces();
+        $monitored = array_values(array_unique(array_merge(
+            $wanInterfaces,
+            array_filter($router->monitored_interfaces ?: [], fn (string $i) => ! str_contains($i, ','))
+        )));
+
+        $routerIfaceOptions = [];
+        if (count($wanInterfaces) > 1) {
+            $routerIfaceOptions[] = [
+                'value' => self::ALL_WAN_INTERFACE,
+                'label' => 'Total Semua WAN ('.count($wanInterfaces).' Port)',
+            ];
+
+            if (! $isMulti) {
+                $interfaceOptions[self::ALL_WAN_INTERFACE] = [
                     'value' => self::ALL_WAN_INTERFACE,
                     'label' => 'Total Semua WAN ('.count($wanInterfaces).' Port)',
-                ];
-
-                if (! $isMulti) {
-                    $interfaceOptions[self::ALL_WAN_INTERFACE] = [
-                        'value' => self::ALL_WAN_INTERFACE,
-                        'label' => 'Total Semua WAN ('.count($wanInterfaces).' Port)',
-                        'router_id' => $router->id,
-                        'interface' => self::ALL_WAN_INTERFACE,
-                    ];
-                }
-            }
-
-            foreach ($monitored as $iface) {
-                $routerIfaceOptions[] = [
-                    'value' => $iface,
-                    'label' => $iface,
-                ];
-
-                $key = $isMulti ? "{$router->id}::{$iface}" : $iface;
-                $interfaceOptions[$key] = [
-                    'value' => $key,
-                    'label' => $isMulti ? "{$router->name} — {$iface}" : $iface,
                     'router_id' => $router->id,
-                    'interface' => $iface,
+                    'interface' => self::ALL_WAN_INTERFACE,
                 ];
             }
+        }
 
-            $validRouterIfaceValues = array_column($routerIfaceOptions, 'value');
-            $defaultRouterIface = count($wanInterfaces) > 1
-                ? self::ALL_WAN_INTERFACE
-                : $router->primaryWanInterface();
-            $requestedForRouter = $routerInterfaces[$router->id] ?? null;
-            $activeRouterIface = ($requestedForRouter && in_array($requestedForRouter, $validRouterIfaceValues, true))
-                ? $requestedForRouter
-                : $defaultRouterIface;
+        foreach ($monitored as $iface) {
+            $routerIfaceOptions[] = [
+                'value' => $iface,
+                'label' => $iface,
+            ];
 
-            $rWanRx = 0;
-            $rWanTx = 0;
-            foreach ($wanInterfaces as $wanIface) {
-                $latest = $latestMetricsByKey->get("{$router->id}|{$wanIface}");
+            $key = $isMulti ? "{$router->id}::{$iface}" : $iface;
+            $interfaceOptions[$key] = [
+                'value' => $key,
+                'label' => $isMulti ? "{$router->name} — {$iface}" : $iface,
+                'router_id' => $router->id,
+                'interface' => $iface,
+            ];
+        }
 
-                if ($latest) {
-                    $rWanRx += $latest->rx_bps;
-                    $rWanTx += $latest->tx_bps;
-                }
+        $validRouterIfaceValues = array_column($routerIfaceOptions, 'value');
+        $defaultRouterIface = count($wanInterfaces) > 1
+            ? self::ALL_WAN_INTERFACE
+            : $router->primaryWanInterface();
+        $requestedForRouter = $routerInterfaces[$router->id] ?? null;
+        $activeRouterIface = ($requestedForRouter && in_array($requestedForRouter, $validRouterIfaceValues, true))
+            ? $requestedForRouter
+            : $defaultRouterIface;
+
+        $rWanRx = 0;
+        $rWanTx = 0;
+        foreach ($wanInterfaces as $wanIface) {
+            $latest = $snapshots['latest_metrics']->get("{$router->id}|{$wanIface}");
+            if ($latest) {
+                $rWanRx += $latest->rx_bps;
+                $rWanTx += $latest->tx_bps;
             }
+        }
 
-            $totalWanRxBps += $rWanRx;
-            $totalWanTxBps += $rWanTx;
-            $totalWanCapacityMbps += max(1, $router->wan_capacity_mbps);
+        $capMbps = max(1, $router->wan_capacity_mbps);
+        $rUtil = round((max($rWanRx, $rWanTx) / ($capMbps * 1_000_000)) * 100, 1);
 
-            $rCapBps = max(1, $router->wan_capacity_mbps) * 1_000_000;
-            $rUtil = round((max($rWanRx, $rWanTx) / $rCapBps) * 100, 1);
+        $ispTargets = $router->isp_ping_targets ?: ['8.8.8.8'];
+        /** @var Collection<int, IspLinkCheck> $ispChecks */
+        $ispChecks = collect($ispTargets)
+            ->map(fn (string $t) => $snapshots['latest_isp']->get("{$router->id}|{$t}"))
+            ->filter()
+            ->values();
 
-            $ispTargets = $router->isp_ping_targets ?: ['8.8.8.8'];
-            $ispChecks = collect($ispTargets)
-                ->map(fn (string $t) => $latestIspByKey->get("{$router->id}|{$t}"))
-                ->filter()
-                ->values();
+        $rIspUp = $ispChecks->isEmpty() || $ispChecks->contains(fn (IspLinkCheck $c) => $c->status === 'up');
+        $rLatency = $ispChecks->whereNotNull('latency_ms')->avg('latency_ms');
 
-            $rIspUp = $ispChecks->isEmpty() || $ispChecks->contains(fn (IspLinkCheck $c) => $c->status === 'up');
-            $rLatency = $ispChecks->whereNotNull('latency_ms')->avg('latency_ms');
+        $routerIspTargets = [];
+        foreach ($ispChecks as $check) {
+            $routerIspTargets[] = [
+                'router_name' => $router->name,
+                'target' => $check->target,
+                'status' => $check->status,
+                'latency_ms' => $check->latency_ms,
+                'packet_loss_percent' => $check->packet_loss_percent,
+            ];
+        }
 
-            if ($router->status === 'offline') {
-                $anyRouterOffline = true;
-            }
-            if (! $rIspUp) {
-                $anyIspDown = true;
-            }
+        $rHealth = 'normal';
+        if ($router->status === 'offline' || ! $rIspUp || $rUtil >= 85 || $router->cpu_load >= 85) {
+            $rHealth = 'kritis';
+        } elseif ($rUtil >= 65 || $router->cpu_load >= 65) {
+            $rHealth = 'waspada';
+        }
 
-            foreach ($ispChecks as $check) {
-                $allIspTargets[] = [
-                    'router_name' => $router->name,
-                    'target' => $check->target,
-                    'status' => $check->status,
-                    'latency_ms' => $check->latency_ms,
-                    'packet_loss_percent' => $check->packet_loss_percent,
-                ];
-            }
+        $counts = $snapshots['device_counts']->get($router->id);
+        $memPercent = $router->memory_total_mb > 0
+            ? round(($router->memory_used_mb / $router->memory_total_mb) * 100, 1)
+            : 0;
 
-            $rHealth = 'normal';
-            if ($router->status === 'offline' || ! $rIspUp || $rUtil >= 85 || $router->cpu_load >= 85) {
-                $rHealth = 'kritis';
-            } elseif ($rUtil >= 65 || $router->cpu_load >= 65) {
-                $rHealth = 'waspada';
-            }
-
-            $counts = $deviceCounts->get($router->id);
-            $memPercent = $router->memory_total_mb > 0
-                ? round(($router->memory_used_mb / $router->memory_total_mb) * 100, 1)
-                : 0;
-
-            $routersOverview[] = [
+        return [
+            'overview' => [
                 'id' => $router->id,
                 'name' => $router->name,
                 'host' => $router->host,
@@ -300,59 +456,69 @@ class DashboardController extends Controller
                 'devices_online' => (int) ($counts->online ?? 0),
                 'devices_total' => (int) ($counts->total ?? 0),
                 'devices_blocked' => (int) ($counts->blocked ?? 0),
-                'dns_bypass_24h' => (int) ($dnsBypassByRouter[$router->id] ?? 0),
-                'last_polled_at' => $router->last_polled_at?->timezone($tz)->format('H:i:s, d M Y'),
+                'dns_bypass_24h' => (int) ($snapshots['dns_bypass'][$router->id] ?? 0),
+                'last_polled_at' => $router->last_polled_at?->copy()->timezone($tz)->format('H:i:s, d M Y'),
                 'last_error' => $router->last_error,
                 'interfaces' => $routerIfaceOptions,
                 'active_interface' => $activeRouterIface,
                 'chart' => $this->buildTrafficSeries($router, $activeRouterIface, $range),
-            ];
-        }
+            ],
+            'wan_rx_bps' => $rWanRx,
+            'wan_tx_bps' => $rWanTx,
+            'wan_capacity_mbps' => $capMbps,
+            'is_offline' => $router->status === 'offline',
+            'is_isp_down' => ! $rIspUp,
+            'isp_targets' => $routerIspTargets,
+        ];
+    }
 
-        $primaryRouter = $routers->first();
-        $totalCapacityBps = max(1, $totalWanCapacityMbps) * 1_000_000;
-        $wanUtilPercent = round((max($totalWanRxBps, $totalWanTxBps) / $totalCapacityBps) * 100, 1);
-        $maxCpu = (int) $routers->max('cpu_load');
-        $avgLatency = collect($allIspTargets)->whereNotNull('latency_ms')->avg('latency_ms');
-
-        // Overall health indicator (normal / waspada / kritis) per FR-04
-        $healthStatus = 'normal';
-        $healthHeadline = $isMulti
-            ? "Seluruh {$routers->count()} MikroTik berjalan normal dan stabil."
-            : 'Jaringan berjalan normal dan stabil.';
-
+    /**
+     * Evaluate overall health indicator (normal / waspada / kritis) per FR-04.
+     *
+     * @param  Collection<int, Router>  $routers
+     * @return array{0: string, 1: string}
+     */
+    private function resolveHealthBanner(
+        Collection $routers,
+        bool $isMulti,
+        bool $anyRouterOffline,
+        bool $anyIspDown,
+        float $wanUtilPercent,
+        int $maxCpu,
+    ): array {
         if ($anyRouterOffline) {
             $offlineNames = $routers->where('status', 'offline')->pluck('name')->implode(', ');
-            $healthStatus = 'kritis';
-            $healthHeadline = "Router tidak terjangkau (Offline): {$offlineNames}. Menampilkan data terakhir.";
-        } elseif ($anyIspDown) {
-            $healthStatus = 'kritis';
-            $healthHeadline = 'Salah satu atau lebih link ISP terdeteksi putus (Down). Cek halaman Pemantauan ISP.';
-        } elseif ($wanUtilPercent >= 85 || $maxCpu >= 85) {
-            $healthStatus = 'kritis';
-            $healthHeadline = "Bandwidth WAN jenuh ({$wanUtilPercent}%) atau CPU router tinggi ({$maxCpu}%). Periksa Top User di bawah.";
-        } elseif ($wanUtilPercent >= 65 || $maxCpu >= 65) {
-            $healthStatus = 'waspada';
-            $healthHeadline = "Pemakaian WAN meningkat ({$wanUtilPercent}% kapasitas). Pantau pengguna teratas.";
+
+            return ['kritis', "Router tidak terjangkau (Offline): {$offlineNames}. Menampilkan data terakhir."];
         }
 
-        // Resolve active interface for traffic chart.
-        $defaultOption = reset($interfaceOptions) ?: [
-            'value' => $primaryRouter->primaryWanInterface(),
-            'label' => $primaryRouter->primaryWanInterface(),
-            'router_id' => $primaryRouter->id,
-            'interface' => $primaryRouter->primaryWanInterface(),
+        if ($anyIspDown) {
+            return ['kritis', 'Salah satu atau lebih link ISP terdeteksi putus (Down). Cek halaman Pemantauan ISP.'];
+        }
+
+        if ($wanUtilPercent >= 85 || $maxCpu >= 85) {
+            return ['kritis', "Bandwidth WAN jenuh ({$wanUtilPercent}%) atau CPU router tinggi ({$maxCpu}%). Periksa Top User di bawah."];
+        }
+
+        if ($wanUtilPercent >= 65 || $maxCpu >= 65) {
+            return ['waspada', "Pemakaian WAN meningkat ({$wanUtilPercent}% kapasitas). Pantau pengguna teratas."];
+        }
+
+        return [
+            'normal',
+            $isMulti
+                ? "Seluruh {$routers->count()} MikroTik berjalan normal dan stabil."
+                : 'Jaringan berjalan normal dan stabil.',
         ];
-        $selectedOption = ($requestedInterface && isset($interfaceOptions[$requestedInterface]))
-            ? $interfaceOptions[$requestedInterface]
-            : $defaultOption;
-        /** @var Router $chartRouter */
-        $chartRouter = $routersById->get($selectedOption['router_id']) ?? $primaryRouter;
+    }
 
-        $onlineDevicesCount = (int) $deviceCounts->sum('online');
-        $blockedDevicesCount = (int) $deviceCounts->sum('blocked');
-        $totalDevicesCount = (int) $deviceCounts->sum('total');
-
+    /**
+     * @param  array<int, int>  $routerIds
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildTopUsersPayload(array $routerIds): array
+    {
+        /** @var Collection<int, Device> $topUsers */
         $topUsers = Device::query()
             ->with('router:id,name')
             ->whereIn('router_id', $routerIds)
@@ -366,7 +532,7 @@ class DashboardController extends Controller
             ->selectRaw('COALESCE(SUM(current_rx_bps + current_tx_bps), 0) as total')
             ->value('total'));
 
-        $topUsersPayload = $topUsers->map(function (Device $d) use ($totalUserBps): array {
+        return $topUsers->map(function (Device $d) use ($totalUserBps): array {
             $total = $d->current_rx_bps + $d->current_tx_bps;
 
             return [
@@ -392,16 +558,27 @@ class DashboardController extends Controller
                 'access_profile_enforced' => (bool) $d->access_profile_enforced,
                 'bandwidth_limit_up' => $d->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d->bandwidth_limit_down,
+                'simple_queue_group' => $d->simple_queue_group,
                 'dns_bypass_suspected' => $d->dns_bypass_suspected,
             ];
         })->all();
+    }
 
-        $recentAlerts = AlertEvent::query()
+    /**
+     * @param  array<int, int>  $routerIds
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildRecentAlertsPayload(array $routerIds, string $tz): array
+    {
+        /** @var Collection<int, AlertEvent> $recentAlertRows */
+        $recentAlertRows = AlertEvent::query()
             ->with('router:id,name')
             ->whereIn('router_id', $routerIds)
             ->orderByDesc('created_at')
             ->limit(5)
-            ->get()
+            ->get();
+
+        return $recentAlertRows
             ->map(fn (AlertEvent $e) => [
                 'id' => $e->id,
                 'router_name' => $e->router?->name ?? '-',
@@ -413,61 +590,6 @@ class DashboardController extends Controller
                 'time' => $e->created_at?->timezone($tz)->format('H:i, d M'),
             ])
             ->all();
-
-        $dnsBypassCount = (int) $dnsBypassByRouter->sum();
-
-        $totalMemUsed = (int) $routers->sum('memory_used_mb');
-        $totalMemCap = (int) $routers->sum('memory_total_mb');
-
-        return [
-            'is_multi_mode' => $isMulti,
-            'routers_overview' => $routersOverview,
-            'router' => [
-                'id' => $isMulti ? null : $primaryRouter->id,
-                'name' => $isMulti ? "Semua MikroTik ({$routers->count()} Router)" : $primaryRouter->name,
-                'host' => $isMulti ? "{$routers->where('status', 'online')->count()}/{$routers->count()} Online" : $primaryRouter->host,
-                'status' => $anyRouterOffline ? 'offline' : $primaryRouter->status,
-                'cpu_load' => $isMulti ? (int) round($routers->avg('cpu_load')) : $primaryRouter->cpu_load,
-                'memory_used_mb' => $totalMemUsed,
-                'memory_total_mb' => $totalMemCap,
-                'memory_percent' => $totalMemCap > 0 ? round(($totalMemUsed / $totalMemCap) * 100, 1) : 0,
-                'uptime' => $isMulti ? "{$routers->where('status', 'online')->count()} aktif" : ($primaryRouter->uptime ?? '-'),
-                'routeros_version' => $isMulti ? 'Multi-Router' : ($primaryRouter->routeros_version ?? '-'),
-                'wan_interface' => $isMulti ? 'Total Semua WAN' : $primaryRouter->wan_interface,
-                'wan_capacity_mbps' => $totalWanCapacityMbps,
-                'last_polled_at' => $routers->max('last_polled_at')?->timezone($tz)->format('H:i:s, d M Y'),
-                'last_error' => $primaryRouter->last_error,
-                'technician_max_block_minutes' => (int) ($routers->min('technician_max_block_minutes') ?? 60),
-            ],
-            'health' => [
-                'status' => $healthStatus,
-                'headline' => $healthHeadline,
-            ],
-            'wan' => [
-                'rx_bps' => $totalWanRxBps,
-                'tx_bps' => $totalWanTxBps,
-                'rx_formatted' => $this->calculator->formatRate($totalWanRxBps),
-                'tx_formatted' => $this->calculator->formatRate($totalWanTxBps),
-                'utilization_percent' => $wanUtilPercent,
-            ],
-            'isp' => [
-                'status' => $anyIspDown ? 'down' : 'up',
-                'latency_ms' => $avgLatency !== null ? round((float) $avgLatency, 1) : null,
-                'targets' => $allIspTargets,
-            ],
-            'devices' => [
-                'online' => $onlineDevicesCount,
-                'total' => $totalDevicesCount,
-                'blocked' => $blockedDevicesCount,
-                'dns_bypass_24h' => $dnsBypassCount,
-            ],
-            'interfaces' => array_values($interfaceOptions),
-            'active_interface' => $selectedOption['value'],
-            'range' => $range,
-            'chart' => $this->buildTrafficSeries($chartRouter, $selectedOption['interface'], $range),
-            'top_users' => $topUsersPayload,
-            'recent_alerts' => $recentAlerts,
-        ];
     }
 
     /**

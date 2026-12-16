@@ -14,6 +14,7 @@ use App\Models\ServiceCategory;
 use App\Models\TrafficMetric;
 use App\Services\MikroTik\RouterOsV6Client;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -40,7 +41,7 @@ class PollingService
         }
 
         try {
-            $now = now();
+            $now = Carbon::now();
 
             $resource = $this->client->fetchResource($router);
             $interfaces = $this->client->fetchInterfaces($router);
@@ -70,6 +71,10 @@ class PollingService
                 $this->syncAddressListStates($router, $addressLists, $devicesByIp);
             }
             $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
+            $queueGroups = $this->client instanceof RouterOsV6Client ? $this->client->lastQueueGroups($router) : null;
+            if ($queueGroups !== null) {
+                $this->syncSimpleQueueGroups($router, $queueGroups, $devicesByIp);
+            }
             $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues, $devicesByIp, $now);
             // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
             $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
@@ -399,10 +404,105 @@ class PollingService
         array $devicesByIp,
         Carbon $now,
     ): void {
+        /** @var Collection<int, ServiceCategory> $categories */
         $categories = ServiceCategory::query()->where('is_active', true)->get();
         $categoriesBySlug = $categories->keyBy('slug');
+        /** @var ServiceCategory|null $largeDownloadCategory */
         $largeDownloadCategory = $categoriesBySlug->get('download-besar');
         $largeBytesThreshold = (int) config('netwatch.large_download_bytes_threshold', 50 * 1024 * 1024);
+        $interval = max(1, $router->polling_interval_seconds);
+
+        $grouped = $this->groupConnectionsByDomain($connections, $dnsCache, $categoryIpMap, $devicesByIp);
+
+        // Preload active sessions in a single query to avoid N+1 lookups per domain.
+        /** @var Collection<int, DomainActivity> $activeSessionRows */
+        $activeSessionRows = DomainActivity::query()
+            ->where('router_id', $router->id)
+            ->where('status', 'active')
+            ->get();
+        $activeSessions = $activeSessionRows->keyBy(fn (DomainActivity $a) => "{$a->device_id}|{$a->domain}");
+
+        foreach ($grouped as $key => $item) {
+            $device = $item['device'];
+            $domain = $item['domain'];
+
+            /** @var DomainActivity|null $session */
+            $session = $activeSessions->get($key);
+
+            $rxDelta = $session ? ($this->calculator->calculateDeltaBytes($session->rx_bytes, $item['rx_bytes']) ?? 0) : $item['rx_bytes'];
+            $txDelta = $session ? ($this->calculator->calculateDeltaBytes($session->tx_bytes, $item['tx_bytes']) ?? 0) : $item['tx_bytes'];
+            $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
+            $txBps = $this->calculator->calculateBps($txDelta, $interval);
+
+            // Match explicit service category first; only promote generic/unclassified traffic to "Download Besar" (FR-08).
+            $totalBytes = max($item['rx_bytes'] + $item['tx_bytes'], $session ? ($session->rx_bytes + $session->tx_bytes) : 0);
+            $matchedCategory = $item['forced_slug'] !== null
+                ? ($categoriesBySlug->get($item['forced_slug']) ?? $this->calculator->matchDomainCategory($domain, $categories))
+                : $this->calculator->matchDomainCategory($domain, $categories);
+
+            $isGenericCategory = $matchedCategory === null || $matchedCategory->slug === 'lainnya';
+            $category = ($largeDownloadCategory && $isGenericCategory && ($totalBytes >= $largeBytesThreshold || $rxBps >= 20_000_000))
+                ? $largeDownloadCategory
+                : $matchedCategory;
+
+            if ($session) {
+                $session->update([
+                    'service_category_id' => $category?->id,
+                    'rx_bytes' => max($session->rx_bytes, $item['rx_bytes']),
+                    'tx_bytes' => max($session->tx_bytes, $item['tx_bytes']),
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'last_seen_at' => $now,
+                ]);
+            } else {
+                DomainActivity::create([
+                    'router_id' => $router->id,
+                    'device_id' => $device->id,
+                    'service_category_id' => $category?->id,
+                    'domain' => $domain,
+                    'is_cdn_estimate' => ! $item['unmonitored'] && $this->calculator->isCdnDomain($domain),
+                    'is_dns_unmonitored' => $item['unmonitored'],
+                    'rx_bytes' => $item['rx_bytes'],
+                    'tx_bytes' => $item['tx_bytes'],
+                    'rx_bps' => $rxBps,
+                    'tx_bps' => $txBps,
+                    'started_at' => $now,
+                    'last_seen_at' => $now,
+                    'status' => 'active',
+                ]);
+            }
+
+            if ($category && ($rxDelta > 0 || $txDelta > 0)) {
+                CategoryTrafficSample::create([
+                    'router_id' => $router->id,
+                    'service_category_id' => $category->id,
+                    'device_id' => $device->id,
+                    'rx_bytes_delta' => $rxDelta,
+                    'tx_bytes_delta' => $txDelta,
+                    'recorded_at' => $now,
+                ]);
+            }
+        }
+
+        $this->endStaleDomainSessions($router, $now);
+    }
+
+    /**
+     * Resolve each active connection's domain/category via DNS, TLS address-list, game ports, CIDR, or optional PTR
+     * and aggregate bytes per [device_id, domain] (FR-09).
+     *
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
+     * @param  array<string, string>  $dnsCache
+     * @param  array<string, string>  $categoryIpMap
+     * @param  array<string, Device>  $devicesByIp
+     * @return array<string, array{device: Device, domain: string, forced_slug: ?string, unmonitored: bool, rx_bytes: int, tx_bytes: int}>
+     */
+    private function groupConnectionsByDomain(
+        array $connections,
+        array $dnsCache,
+        array $categoryIpMap,
+        array $devicesByIp,
+    ): array {
         $unmatchedMinBytes = (int) config('netwatch.unmatched_wan_min_bytes', 1024 * 1024);
         $ptrEnabled = (bool) config('netwatch.ptr_lookup_enabled', false) && ! app()->runningUnitTests();
         $ptrMaxLookups = max(0, (int) config('netwatch.ptr_max_lookups_per_poll', 2));
@@ -410,9 +510,7 @@ class PollingService
         $ptrDirty = false;
         $ptrLookups = 0;
         $ptrDeadline = microtime(true) + 2.0;
-        $interval = max(1, $router->polling_interval_seconds);
 
-        // Group active connections by [device_id, domain] to aggregate per user + domain (FR-09).
         $grouped = [];
         foreach ($connections as $conn) {
             $device = $devicesByIp[$conn['src_ip']] ?? null;
@@ -500,81 +598,19 @@ class PollingService
             if (count($ptrCache) > 4000) {
                 $ptrCache = array_slice($ptrCache, -4000, null, true);
             }
-            Cache::put('netwatch:ptr_cache', $ptrCache, now()->addHours(24));
+            Cache::put('netwatch:ptr_cache', $ptrCache, Carbon::now()->addHours(24));
         }
 
-        // Preload active sessions in a single query to avoid N+1 lookups per domain.
-        $activeSessions = DomainActivity::query()
-            ->where('router_id', $router->id)
-            ->where('status', 'active')
-            ->get()
-            ->keyBy(fn (DomainActivity $a) => "{$a->device_id}|{$a->domain}");
+        return $grouped;
+    }
 
-        foreach ($grouped as $key => $item) {
-            /** @var Device $device */
-            $device = $item['device'];
-            $domain = $item['domain'];
-
-            /** @var DomainActivity|null $session */
-            $session = $activeSessions->get($key);
-
-            $rxDelta = $session ? ($this->calculator->calculateDeltaBytes($session->rx_bytes, $item['rx_bytes']) ?? 0) : $item['rx_bytes'];
-            $txDelta = $session ? ($this->calculator->calculateDeltaBytes($session->tx_bytes, $item['tx_bytes']) ?? 0) : $item['tx_bytes'];
-            $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
-            $txBps = $this->calculator->calculateBps($txDelta, $interval);
-
-            // Match explicit service category first; only promote generic/unclassified traffic to "Download Besar" (FR-08).
-            $totalBytes = max($item['rx_bytes'] + $item['tx_bytes'], $session ? ($session->rx_bytes + $session->tx_bytes) : 0);
-            $matchedCategory = $item['forced_slug'] !== null
-                ? ($categoriesBySlug->get($item['forced_slug']) ?? $this->calculator->matchDomainCategory($domain, $categories))
-                : $this->calculator->matchDomainCategory($domain, $categories);
-
-            $isGenericCategory = $matchedCategory === null || $matchedCategory->slug === 'lainnya';
-            $category = ($largeDownloadCategory && $isGenericCategory && ($totalBytes >= $largeBytesThreshold || $rxBps >= 20_000_000))
-                ? $largeDownloadCategory
-                : $matchedCategory;
-
-            if ($session) {
-                $session->update([
-                    'service_category_id' => $category?->id,
-                    'rx_bytes' => max($session->rx_bytes, $item['rx_bytes']),
-                    'tx_bytes' => max($session->tx_bytes, $item['tx_bytes']),
-                    'rx_bps' => $rxBps,
-                    'tx_bps' => $txBps,
-                    'last_seen_at' => $now,
-                ]);
-            } else {
-                DomainActivity::create([
-                    'router_id' => $router->id,
-                    'device_id' => $device->id,
-                    'service_category_id' => $category?->id,
-                    'domain' => $domain,
-                    'is_cdn_estimate' => ! $item['unmonitored'] && $this->calculator->isCdnDomain($domain),
-                    'is_dns_unmonitored' => $item['unmonitored'],
-                    'rx_bytes' => $item['rx_bytes'],
-                    'tx_bytes' => $item['tx_bytes'],
-                    'rx_bps' => $rxBps,
-                    'tx_bps' => $txBps,
-                    'started_at' => $now,
-                    'last_seen_at' => $now,
-                    'status' => 'active',
-                ]);
-            }
-
-            if ($category && ($rxDelta > 0 || $txDelta > 0)) {
-                CategoryTrafficSample::create([
-                    'router_id' => $router->id,
-                    'service_category_id' => $category->id,
-                    'device_id' => $device->id,
-                    'rx_bytes_delta' => $rxDelta,
-                    'tx_bytes_delta' => $txDelta,
-                    'recorded_at' => $now,
-                ]);
-            }
-        }
-
-        // End sessions not seen for more than N minutes (default 5 min per FR-09).
+    /**
+     * End active domain sessions not seen for more than N minutes (default 5 min per FR-09).
+     */
+    private function endStaleDomainSessions(Router $router, Carbon $now): void
+    {
         $cutoff = $now->copy()->subMinutes(max(1, $router->session_timeout_minutes));
+        /** @var Collection<int, DomainActivity> $staleSessions */
         $staleSessions = DomainActivity::query()
             ->where('router_id', $router->id)
             ->where('status', 'active')
@@ -988,6 +1024,25 @@ class PollingService
                 $device->update($updates);
                 if (isset($devicesByIp[$ip])) {
                     $devicesByIp[$ip]->fill($updates);
+                }
+            }
+        }
+    }
+
+    /**
+     * Sync manual MikroTik Simple Queue group membership (e.g. "1.1 VIP & Server") onto devices.
+     *
+     * @param  array<string, string>  $queueGroups
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function syncSimpleQueueGroups(Router $router, array $queueGroups, array &$devicesByIp): void
+    {
+        foreach (Device::query()->where('router_id', $router->id)->get() as $device) {
+            $liveGroup = $queueGroups[$device->ip_address] ?? null;
+            if ($device->simple_queue_group !== $liveGroup) {
+                $device->update(['simple_queue_group' => $liveGroup]);
+                if (isset($devicesByIp[$device->ip_address])) {
+                    $devicesByIp[$device->ip_address]->simple_queue_group = $liveGroup;
                 }
             }
         }

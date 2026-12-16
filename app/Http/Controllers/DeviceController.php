@@ -41,7 +41,8 @@ class DeviceController extends Controller
                 $q->where('ip_address', 'like', "%{$search}%")
                     ->orWhere('mac_address', 'like', "%{$search}%")
                     ->orWhere('hostname', 'like', "%{$search}%")
-                    ->orWhere('custom_label', 'like', "%{$search}%");
+                    ->orWhere('custom_label', 'like', "%{$search}%")
+                    ->orWhere('simple_queue_group', 'like', "%{$search}%");
             });
         }
 
@@ -50,6 +51,7 @@ class DeviceController extends Controller
             'offline' => $query->where('is_online', false),
             'blocked' => $query->where('is_blocked', true),
             'limited' => $query->whereNotNull('bandwidth_limit_down'),
+            'queued_group' => $query->whereNotNull('simple_queue_group'),
             'protected' => $query->where('is_protected', true),
             'block_game_sosmed' => $query->where('access_profile', Device::PROFILE_BLOCK_GAME_SOSMED),
             'only_chat_google' => $query->where('access_profile', Device::PROFILE_ONLY_CHAT_GOOGLE),
@@ -89,6 +91,8 @@ class DeviceController extends Controller
                 'access_profile_enforced' => (bool) $d->access_profile_enforced,
                 'bandwidth_limit_up' => $d->bandwidth_limit_up,
                 'bandwidth_limit_down' => $d->bandwidth_limit_down,
+                'queue_name' => $d->queue_name,
+                'simple_queue_group' => $d->simple_queue_group,
                 'dns_bypass_suspected' => $d->dns_bypass_suspected,
                 'download_formatted' => $this->calculator->formatRate($d->current_rx_bps),
                 'upload_formatted' => $this->calculator->formatRate($d->current_tx_bps),

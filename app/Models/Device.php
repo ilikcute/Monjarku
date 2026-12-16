@@ -50,6 +50,7 @@ class Device extends Model
         'bandwidth_limit_up',
         'bandwidth_limit_down',
         'queue_name',
+        'simple_queue_group',
         'dns_bypass_suspected',
         'last_rx_bytes',
         'last_tx_bytes',

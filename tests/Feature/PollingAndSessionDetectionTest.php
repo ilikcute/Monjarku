@@ -12,7 +12,10 @@ use App\Models\IspLinkCheck;
 use App\Models\Router;
 use App\Models\ServiceCategory;
 use App\Models\TrafficMetric;
+use App\Models\User;
+use App\Services\MikroTik\RouterOsV6Client;
 use App\Services\PollingService;
+use App\Services\RouterControlService;
 use Illuminate\Support\Facades\Queue;
 
 function makeRouter(array $overrides = []): Router
@@ -550,4 +553,57 @@ it('classifies game ports, MikroTik TLS category lists, shared cross-router DNS,
     expect($protectedDns->fresh()->dns_bypass_suspected)->toBeFalse();
     expect(DnsBypassEvent::where('source_ip', '192.168.48.51')->exists())->toBeTrue();
     expect(Device::where('ip_address', '192.168.48.51')->first()->dns_bypass_suspected)->toBeTrue();
+});
+
+it('syncs MikroTik Simple Queue group membership onto devices and protects manual queues from deletion', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+    $vipDevice = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.182',
+        'is_online' => true,
+    ]);
+    $manualSingle = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.189',
+        'is_online' => true,
+        'queue_name' => '1.1 VIP & Manager',
+        'bandwidth_limit_up' => '35M',
+        'bandwidth_limit_down' => '140M',
+    ]);
+
+    $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('lastQueueGroups')->andReturn([
+        '192.168.25.182' => '1.1 VIP & Server',
+        '192.168.25.189' => '1.1 VIP & Manager',
+    ]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'nw-dns-bypass' => [],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+        'nw-cat-game' => [],
+        'nw-cat-streaming' => [],
+        'nw-cat-sosmed' => [],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    expect($vipDevice->fresh()->simple_queue_group)->toBe('1.1 VIP & Server');
+    expect($manualSingle->fresh()->simple_queue_group)->toBe('1.1 VIP & Manager');
+
+    $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
+    expect(fn () => app(RouterControlService::class)->removeBandwidthLimit($admin, $manualSingle->fresh()))
+        ->toThrow(DomainException::class);
 });

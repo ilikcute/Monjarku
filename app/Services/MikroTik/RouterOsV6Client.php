@@ -38,6 +38,9 @@ class RouterOsV6Client implements MikroTikClient
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-profile-only-chat-google',
     ];
 
+    /** @var array<int, array<string, string>> */
+    private array $lastQueueGroups = [];
+
     public function testConnection(Router $router, string $mode = 'read'): array
     {
         try {
@@ -163,10 +166,82 @@ class RouterOsV6Client implements MikroTikClient
     public function fetchSimpleQueues(Router $router): array
     {
         $rows = $this->run($router, 'read', '/queue/simple/print', [
-            '=.proplist=name,target,bytes,max-limit,disabled',
+            '=.proplist=name,target,dst,bytes,max-limit,disabled',
         ]);
 
+        $this->lastQueueGroups[(int) ($router->id ?? 0)] = $this->parseSimpleQueueGroupMap($rows);
+
         return $this->parseSimpleQueueRows($rows);
+    }
+
+    /**
+     * Return IP -> Simple Queue group name captured during the most recent fetchSimpleQueues() call.
+     *
+     * @return array<string, string>|null
+     */
+    public function lastQueueGroups(Router $router): ?array
+    {
+        return $this->lastQueueGroups[(int) ($router->id ?? 0)] ?? null;
+    }
+
+    /**
+     * Map explicit host (/32) IP addresses to their active MikroTik Simple Queue group name
+     * (e.g. "1.1 VIP & Server", "1.2 Divisi Prioritas", "1.3 WiFi Office"), skipping NetWatch-managed
+     * per-device limit queues, local bypass queues (with dst), disabled queues, and /24 subnet catch-alls.
+     *
+     * @param  array<int, array<string, string>>  $rows
+     * @return array<string, string>
+     */
+    public function parseSimpleQueueGroupMap(array $rows): array
+    {
+        $map = [];
+        foreach ($rows as $row) {
+            if (strtolower((string) ($row['disabled'] ?? 'false')) === 'true') {
+                continue;
+            }
+
+            if (trim((string) ($row['dst'] ?? '')) !== '') {
+                continue;
+            }
+
+            $name = trim((string) ($row['name'] ?? ''));
+            if ($name === '' || str_starts_with(strtolower($name), 'netwatch-')) {
+                continue;
+            }
+
+            $target = trim((string) ($row['target'] ?? ''));
+            if ($target === '') {
+                continue;
+            }
+
+            foreach (explode(',', $target) as $rawEntry) {
+                $entry = trim($rawEntry);
+                if ($entry === '') {
+                    continue;
+                }
+
+                [$targetIp, $prefix] = array_pad(explode('/', $entry), 2, '32');
+                $lastOctet = str_contains($targetIp, '.') ? (int) substr($targetIp, strrpos($targetIp, '.') + 1) : -1;
+
+                if (
+                    ! filter_var($targetIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+                    || $targetIp === '0.0.0.0'
+                    || ! ctype_digit((string) $prefix)
+                    || (int) $prefix !== 32
+                    || $lastOctet === 0
+                    || $lastOctet === 255
+                ) {
+                    continue;
+                }
+
+                // Preserve first matching queue name to match RouterOS top-to-bottom Simple Queue precedence.
+                if (! isset($map[$targetIp])) {
+                    $map[$targetIp] = mb_substr($name, 0, 120);
+                }
+            }
+        }
+
+        return $map;
     }
 
     /**

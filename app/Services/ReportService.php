@@ -714,6 +714,7 @@ class ReportService
                 'access_profile_enforced' => (bool) $device->access_profile_enforced,
                 'bandwidth_limit_up' => $device->bandwidth_limit_up,
                 'bandwidth_limit_down' => $device->bandwidth_limit_down,
+                'simple_queue_group' => $device->simple_queue_group,
                 'total_bytes' => $totalBytes,
                 'total_formatted' => $this->calculator->formatBytes($totalBytes),
                 'router_share_percent' => $routerShare,

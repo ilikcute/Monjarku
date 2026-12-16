@@ -67,7 +67,19 @@ it('skips comma-separated multi-IP group queues and subnet queues in fetchSimple
     expect($captured)->toBe([
         'mode' => 'read',
         'command' => '/queue/simple/print',
-        'params' => ['=.proplist=name,target,bytes,max-limit,disabled'],
+        'params' => ['=.proplist=name,target,dst,bytes,max-limit,disabled'],
+    ]);
+
+    expect($client->lastQueueGroups(new Router(['name' => 'MikroTik 236'])))->toBe([
+        '192.168.25.28' => '1.1 VIP & Server',
+        '192.168.25.38' => '1.1 VIP & Server',
+        '192.168.25.50' => '1.1 VIP & Server',
+        '192.168.25.18' => '1.2 Divisi Prioritas',
+        '192.168.25.37' => '1.2 Divisi Prioritas',
+        '192.168.25.20' => '1.3 WiFi Office',
+        '192.168.25.49' => '1.3 WiFi Office',
+        '192.168.25.53' => '1.3 WiFi Office',
+        '192.168.25.99' => 'single-host-no-prefix',
     ]);
 
     expect($queues)->toHaveCount(2);

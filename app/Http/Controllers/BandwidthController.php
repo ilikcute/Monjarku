@@ -51,7 +51,7 @@ class BandwidthController extends Controller
         $categoryUsage = $routers->isNotEmpty()
             ? $this->windowService->categories(
                 $routers,
-                $startAt ?? ($range === 'live' ? now()->subHour() : $this->rangeStart($range)),
+                $startAt ?? ($range === 'live' ? Carbon::now()->subHour() : $this->rangeStart($range)),
                 $endAt
             )
             : [];
@@ -61,20 +61,22 @@ class BandwidthController extends Controller
             ? $this->windowService->topDomains($routers, $startAt, $endAt, $limit)
             : [];
 
-        $categories = ServiceCategory::query()
+        /** @var Collection<int, ServiceCategory> $categoryRows */
+        $categoryRows = ServiceCategory::query()
             ->orderByDesc('is_system')
             ->orderBy('name')
-            ->get()
-            ->map(fn (ServiceCategory $c) => [
-                'id' => $c->id,
-                'slug' => $c->slug,
-                'name' => $c->name,
-                'color' => $c->color,
-                'domain_patterns' => $c->domain_patterns ?? [],
-                'firewall_rule_comment' => $c->firewall_rule_comment,
-                'is_system' => $c->is_system,
-                'is_active' => $c->is_active,
-            ]);
+            ->get();
+
+        $categories = $categoryRows->map(fn (ServiceCategory $c) => [
+            'id' => $c->id,
+            'slug' => $c->slug,
+            'name' => $c->name,
+            'color' => $c->color,
+            'domain_patterns' => $c->domain_patterns ?? [],
+            'firewall_rule_comment' => $c->firewall_rule_comment,
+            'is_system' => $c->is_system,
+            'is_active' => $c->is_active,
+        ]);
 
         $singleRouter = $routers->count() === 1 ? $routers->first() : null;
 
@@ -202,6 +204,7 @@ class BandwidthController extends Controller
         $routerIds = $routers->pluck('id')->all();
 
         if ($range === 'live') {
+            /** @var Collection<int, Device> $devices */
             $devices = Device::query()
                 ->with('router:id,name')
                 ->whereIn('router_id', $routerIds)
@@ -229,6 +232,7 @@ class BandwidthController extends Controller
                     'access_profile_enforced' => (bool) $d->access_profile_enforced,
                     'bandwidth_limit_up' => $d->bandwidth_limit_up,
                     'bandwidth_limit_down' => $d->bandwidth_limit_down,
+                    'simple_queue_group' => $d->simple_queue_group,
                     'download_value' => $d->current_rx_bps,
                     'upload_value' => $d->current_tx_bps,
                     'total_value' => $total,
@@ -289,12 +293,15 @@ class BandwidthController extends Controller
      */
     private function buildDnsBypass(Collection $routers): array
     {
-        return DnsBypassEvent::query()
+        /** @var Collection<int, DnsBypassEvent> $events */
+        $events = DnsBypassEvent::query()
             ->with(['device', 'router:id,name'])
             ->whereIn('router_id', $routers->pluck('id')->all())
             ->orderByDesc('last_detected_at')
             ->limit(50)
-            ->get()
+            ->get();
+
+        return $events
             ->map(fn (DnsBypassEvent $e) => [
                 'id' => $e->id,
                 'router_name' => $e->router?->name ?? '-',
@@ -318,10 +325,10 @@ class BandwidthController extends Controller
     private function rangeStart(string $range): Carbon
     {
         return match ($range) {
-            '1h' => now()->subHour(),
-            '7d' => now()->subDays(7),
-            '30d' => now()->subDays(30),
-            default => now()->subDay(),
+            '1h' => Carbon::now()->subHour(),
+            '7d' => Carbon::now()->subDays(7),
+            '30d' => Carbon::now()->subDays(30),
+            default => Carbon::now()->subDay(),
         };
     }
 
