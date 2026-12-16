@@ -130,3 +130,33 @@ it('places per-host /32 simple queues after local bypass queues and before PCQ s
     // IP outside 192.168.48.0/24 returns null unless a broader catch-all (e.g. 0.0.0.0/0) exists.
     expect($client->findSimpleQueueInsertBefore($rows, '10.99.0.5'))->toBeNull();
 });
+
+it('prioritizes highest-byte WAN flows and DNS bypass probes before slicing active connections', function () {
+    $captured = null;
+
+    $client = new class($captured) extends RouterOsV6Client
+    {
+        public function __construct(private mixed &$captured) {}
+
+        protected function run(Router $router, string $mode, string $command, array $params = []): array
+        {
+            $this->captured = compact('mode', 'command', 'params');
+
+            return [
+                // Idle LAN-to-LAN flow appearing first in RouterOS output must NOT crowd out active WAN flows.
+                ['src-address' => '192.168.25.10:50000', 'dst-address' => '192.168.25.246:445', 'protocol' => 'tcp', 'orig-bytes' => '100', 'repl-bytes' => '200'],
+                ['src-address' => '192.168.25.20:51000', 'dst-address' => '142.250.1.1:443', 'protocol' => 'tcp', 'orig-bytes' => '1000', 'repl-bytes' => '5000'],
+                ['src-address' => '192.168.25.30:52000', 'dst-address' => '1.1.1.1:853', 'protocol' => 'tcp', 'orig-bytes' => '300', 'repl-bytes' => '400'],
+                ['src-address' => '192.168.25.40:53000', 'dst-address' => '36.66.179.217:30001', 'protocol' => 'udp', 'orig-bytes' => '500000', 'repl-bytes' => '9000000'],
+            ];
+        }
+    };
+
+    $conns = $client->fetchActiveConnections(new Router(['name' => 'MikroTik 238']), 3);
+
+    expect($captured['params'])->toBe(['=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes']);
+    expect($conns)->toHaveCount(3);
+    expect($conns[0]['dst_ip'])->toBe('36.66.179.217'); // Highest-byte WAN flow first
+    expect($conns[1]['dst_ip'])->toBe('142.250.1.1');   // Second WAN flow
+    expect($conns[2]['dst_port'])->toBe(853);           // DNS probe retained ahead of LAN-to-LAN
+});

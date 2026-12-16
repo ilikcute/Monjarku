@@ -47,6 +47,9 @@ class RouterOsScriptGenerator
 # 4. Deteksi Bypass DNS (FR-10): DNS Publik, DoT (port 853), & DoH
 {$dohLines}
 
+/ip firewall filter add chain=forward in-interface-list=LAN protocol=tcp dst-port=853 action=add-src-to-address-list address-list=nw-dns-bypass address-list-timeout=1h comment="nw-track-bypass-dot"
+/ip firewall filter add chain=forward in-interface-list=LAN protocol=tcp dst-port=443 dst-address-list=netwatch-doh-servers action=add-src-to-address-list address-list=nw-dns-bypass address-list-timeout=1h comment="nw-track-bypass-doh"
+/ip firewall filter add chain=forward in-interface-list=LAN protocol=udp dst-port=443 dst-address-list=netwatch-doh-servers action=add-src-to-address-list address-list=nw-dns-bypass address-list-timeout=1h comment="nw-track-bypass-doh-udp"
 /ip firewall filter add chain=forward protocol=tcp dst-port=853 action=drop comment="netwatch-bypass-dot"
 /ip firewall filter add chain=forward protocol=udp dst-port=53 action=passthrough comment="netwatch-bypass-public-dns"
 /ip firewall filter add chain=forward protocol=tcp dst-port=443 dst-address-list=netwatch-doh-servers action=passthrough comment="netwatch-bypass-doh"
@@ -54,12 +57,35 @@ class RouterOsScriptGenerator
 # 5. Aturan Firewall Drop untuk fitur Blokir Perangkat (FR-13)
 /ip firewall filter add chain=forward src-address-list=netwatch-blocked action=drop place-before=0 comment="netwatch-drop-blocked-devices"
 
-# 6. Kategori Layanan (FR-08)
-# Klasifikasi kategori per IP otomatis berjalan dari DNS Cache (#3) + Active Connections.
-# (Opsional) Jika ingin menambah counter Mangle manual, WAJIB sertakan filter dst-address-list / dst-port,
-# JANGAN gunakan passthrough tanpa filter agar semua traffic tidak terhitung ganda.
-# Contoh:
-# /ip firewall mangle add chain=forward dst-address-list=list-game action=passthrough comment="netwatch-cat-game"
+# 6. Deteksi Ringan Kategori HTTPS (TLS SNI) untuk Game, Streaming, & Sosmed (aman dengan PCC)
+# Hanya memeriksa 6KB pertama (handshake TLS) pada port 443 agar beban CPU/RAM router sangat rendah.
+/ip firewall mangle add chain=forward in-interface-list=LAN protocol=tcp dst-port=443 connection-bytes=0-6000 action=jump jump-target=nw-detect-tls comment="nw-detect-tls-gate"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*moonton* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-moonton"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*mobilelegends* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-mlbb"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*garena* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-garena"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*freefire* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-freefire"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*pubgmobile* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-pubg"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*igamecj* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-igamecj"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*proximabeta* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-tencent"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*steam* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-steam"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*roblox* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-roblox"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*riotgames* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-riot"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*hoyoverse* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-hoyo"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*mihoyo* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-mihoyo"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*epicgames* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-epic"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*supercell* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-supercell"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*googlevideo* action=add-dst-to-address-list address-list=nw-cat-streaming address-list-timeout=1h passthrough=no comment="nw-tls-stream-gvideo"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*youtube* action=add-dst-to-address-list address-list=nw-cat-streaming address-list-timeout=1h passthrough=no comment="nw-tls-stream-youtube"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*netflix* action=add-dst-to-address-list address-list=nw-cat-streaming address-list-timeout=1h passthrough=no comment="nw-tls-stream-netflix"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*twitch.tv* action=add-dst-to-address-list address-list=nw-cat-streaming address-list-timeout=1h passthrough=no comment="nw-tls-stream-twitch"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*vidio.com* action=add-dst-to-address-list address-list=nw-cat-streaming address-list-timeout=1h passthrough=no comment="nw-tls-stream-vidio"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*tiktok* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-tiktok"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*byteoversea* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-bytedance"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*instagram* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-ig"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*facebook* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-fb"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*fbcdn* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-fbcdn"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*x.com* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-x"
+/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*threads.net* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-threads"
 RSC;
     }
 }

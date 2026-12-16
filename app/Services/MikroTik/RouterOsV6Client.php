@@ -25,6 +25,14 @@ class RouterOsV6Client implements MikroTikClient
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-only-chat-google',
     ];
 
+    public const CATEGORY_LISTS = [
+        'game-online' => 'nw-cat-game',
+        'streaming' => 'nw-cat-streaming',
+        'sosmed' => 'nw-cat-sosmed',
+    ];
+
+    public const DNS_BYPASS_LIST_NAME = 'nw-dns-bypass';
+
     private const PROFILE_JUMP_COMMENTS = [
         Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-profile-block-game-sosmed',
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-profile-only-chat-google',
@@ -215,14 +223,36 @@ class RouterOsV6Client implements MikroTikClient
         return $result;
     }
 
-    public function fetchActiveConnections(Router $router, int $limit = 500): array
+    public function fetchActiveConnections(Router $router, int $limit = 2000): array
     {
         $rows = $this->run($router, 'read', '/ip/firewall/connection/print', [
-            '=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes,connection-mark',
+            '=.proplist=src-address,dst-address,protocol,orig-bytes,repl-bytes',
         ]);
 
-        $result = [];
-        foreach (array_slice($rows, 0, max(1, $limit)) as $row) {
+        return $this->parseActiveConnectionRows($rows, $limit);
+    }
+
+    /**
+     * Parse and prioritize active connections before slicing so high-traffic WAN sessions
+     * and DNS bypass probes are never dropped behind idle/LAN connections.
+     *
+     * @param  array<int, array<string, string>>  $rows
+     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int}>
+     */
+    public function parseActiveConnectionRows(array $rows, int $limit = 2000): array
+    {
+        $max = max(1, $limit);
+        $defaultDoh = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112'];
+        $dohIps = app()->bound('config')
+            ? config('netwatch.doh_server_ips', $defaultDoh)
+            : $defaultDoh;
+        $knownDohIps = array_fill_keys($dohIps, true);
+
+        $dnsProbes = [];
+        $wanFlows = [];
+        $otherFlows = [];
+
+        foreach ($rows as $row) {
             [$srcIp] = $this->splitAddressPort((string) ($row['src-address'] ?? ''));
             [$dstIp, $dstPort] = $this->splitAddressPort((string) ($row['dst-address'] ?? ''));
 
@@ -230,18 +260,40 @@ class RouterOsV6Client implements MikroTikClient
                 continue;
             }
 
-            $result[] = [
+            $item = [
                 'src_ip' => $srcIp,
                 'dst_ip' => $dstIp,
                 'dst_port' => $dstPort,
-                'protocol' => (string) ($row['protocol'] ?? 'tcp'),
+                'protocol' => strtolower((string) ($row['protocol'] ?? 'tcp')),
                 'tx_bytes' => max(0, (int) ($row['orig-bytes'] ?? 0)),
                 'rx_bytes' => max(0, (int) ($row['repl-bytes'] ?? 0)),
-                'tls_host' => null,
             ];
+
+            $isDnsProbe = $dstPort === 53
+                || $dstPort === 853
+                || ($dstPort === 443 && isset($knownDohIps[$dstIp]));
+
+            if ($isDnsProbe) {
+                $dnsProbes[] = $item;
+
+                continue;
+            }
+
+            $srcIsPrivate = filter_var($srcIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+            $dstIsPublic = filter_var($dstIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+
+            if ($srcIsPrivate && $dstIsPublic) {
+                $wanFlows[] = $item;
+            } else {
+                $otherFlows[] = $item;
+            }
         }
 
-        return $result;
+        $byBytesDesc = static fn (array $a, array $b): int => ($b['rx_bytes'] + $b['tx_bytes']) <=> ($a['rx_bytes'] + $a['tx_bytes']);
+        usort($wanFlows, $byBytesDesc);
+        usort($otherFlows, $byBytesDesc);
+
+        return array_slice(array_merge($wanFlows, $dnsProbes, $otherFlows), 0, $max);
     }
 
     public function fetchDnsCache(Router $router): array

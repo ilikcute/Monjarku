@@ -36,3 +36,26 @@ it('matches wildcard domain patterns and flags CDN domains', function () {
     expect($calc->domainMatchesPattern('sub.tiktok.com', '*.tiktok.com'))->toBeTrue();
     expect($calc->domainMatchesPattern('nottiktok.com', '*.tiktok.com'))->toBeFalse();
 });
+
+it('detects online game ports while excluding WhatsApp/HTTPS ports and matches known service CIDRs', function () {
+    $calc = new BandwidthCalculator;
+
+    expect($calc->isGamePort('udp', 30001))->toBeTrue(); // Mobile Legends
+    expect($calc->isGamePort('udp', 10012))->toBeTrue(); // PUBG Mobile
+    expect($calc->isGamePort('udp', 27015))->toBeTrue(); // Steam / Valve
+    expect($calc->isGamePort('tcp', 5222))->toBeFalse(); // WhatsApp / XMPP
+    expect($calc->isGamePort('tcp', 5228))->toBeFalse(); // Google Play / Android FCM
+    expect($calc->isGamePort('udp', 5060))->toBeFalse(); // VoIP SIP
+    expect($calc->isGamePort('udp', 5242))->toBeFalse(); // Viber / Chat
+    expect($calc->isGamePort('tcp', 443))->toBeFalse();
+
+    $categories = collect([
+        new ServiceCategory(['slug' => 'sosmed', 'name' => 'Sosmed', 'is_active' => true, 'domain_patterns' => ['*.fbcdn.net']]),
+        new ServiceCategory(['slug' => 'lainnya', 'name' => 'Lainnya', 'is_active' => true, 'domain_patterns' => []]),
+    ]);
+    expect($calc->matchDomainCategory('whatsapp-cdn-shv-01-cgk1.fbcdn.net', $categories)?->slug)->toBe('lainnya');
+    expect($calc->matchDomainCategory('instagram.fjog3-1.fna.fbcdn.net', $categories)?->slug)->toBe('sosmed');
+
+    expect($calc->matchKnownServiceCidr('149.154.170.180'))->toBe('telegram.org');
+    expect($calc->matchKnownServiceCidr('203.0.113.10'))->toBeNull();
+});

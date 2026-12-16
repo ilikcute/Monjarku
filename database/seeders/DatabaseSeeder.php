@@ -101,16 +101,58 @@ class DatabaseSeeder extends Seeder
     }
 
     /**
-     * @return array<string, ServiceCategory>
+     * Canonical default service category definitions (shared by seeder and migrations).
+     *
+     * @return array<int, array{slug: string, name: string, color: string, domain_patterns: array<int, string>, firewall_rule_comment: string, is_system: bool}>
      */
-    private function seedCategories(): array
+    public static function defaultCategoryDefinitions(): array
     {
-        $defs = [
+        return [
             [
                 'slug' => 'game-online',
                 'name' => 'Game Online',
                 'color' => '#ef4444',
-                'domain_patterns' => ['*.steampowered.com', '*.steamcontent.com', '*.mobilelegends.com', '*.riotgames.com', '*.roblox.com', '*.garena.com'],
+                'domain_patterns' => [
+                    '*.steampowered.com',
+                    '*.steamcontent.com',
+                    '*.steamstatic.com',
+                    '*.steamcommunity.com',
+                    '*.valvesoftware.com',
+                    '*.mobilelegends.com',
+                    '*.moonton.com',
+                    '*.youngjoygame.com',
+                    '*.mlbb.com',
+                    '*.garena.com',
+                    '*.garenanow.com',
+                    '*.freefiremobile.com',
+                    '*.pubgmobile.com',
+                    '*.igamecj.com',
+                    '*.proximabeta.com',
+                    '*.intlgame.com',
+                    '*.gcloudcs.com',
+                    '*.levelinfinite.com',
+                    '*.riotgames.com',
+                    '*.pvp.net',
+                    '*.riotcdn.net',
+                    '*.leagueoflegends.com',
+                    '*.roblox.com',
+                    '*.rbxcdn.com',
+                    '*.robloxlabs.com',
+                    '*.hoyoverse.com',
+                    '*.mihoyo.com',
+                    '*.yuanshen.com',
+                    '*.starrails.com',
+                    '*.epicgames.com',
+                    '*.unrealengine.com',
+                    '*.supercell.com',
+                    '*.clashroyale.com',
+                    '*.clashofclans.com',
+                    '*.minecraft.net',
+                    '*.mojang.com',
+                    '*.battlenet.com',
+                    '*.blizzard.com',
+                    '*.ea.com',
+                ],
                 'firewall_rule_comment' => 'netwatch-cat-game',
                 'is_system' => true,
             ],
@@ -118,7 +160,25 @@ class DatabaseSeeder extends Seeder
                 'slug' => 'sosmed',
                 'name' => 'Media Sosial',
                 'color' => '#f59e0b',
-                'domain_patterns' => ['*.tiktok.com', '*.tiktokcdn.com', '*.instagram.com', '*.cdninstagram.com', '*.facebook.com', '*.fbcdn.net', '*.x.com'],
+                'domain_patterns' => [
+                    '*.tiktok.com',
+                    '*.tiktokv.com',
+                    '*.tiktokcdn.com',
+                    '*.tiktokcdn-us.com',
+                    '*.byteoversea.com',
+                    '*.muscdn.com',
+                    '*.ibytedtos.com',
+                    '*.instagram.com',
+                    '*.cdninstagram.com',
+                    '*.threads.net',
+                    '*.facebook.com',
+                    '*.fbcdn.net',
+                    '*.fbsbx.com',
+                    '*.fb.com',
+                    '*.x.com',
+                    '*.twitter.com',
+                    '*.twimg.com',
+                ],
                 'firewall_rule_comment' => 'netwatch-cat-sosmed',
                 'is_system' => true,
             ],
@@ -126,7 +186,13 @@ class DatabaseSeeder extends Seeder
                 'slug' => 'download-besar',
                 'name' => 'Download Besar',
                 'color' => '#8b5cf6',
-                'domain_patterns' => ['*.drive.google.com', '*.mega.nz', '*.mediafire.com', '*.releases.ubuntu.com', '*.windowsupdate.com'],
+                'domain_patterns' => [
+                    '*.drive.google.com',
+                    '*.mega.nz',
+                    '*.mediafire.com',
+                    '*.releases.ubuntu.com',
+                    '*.windowsupdate.com',
+                ],
                 'firewall_rule_comment' => 'netwatch-cat-download',
                 'is_system' => true,
             ],
@@ -134,7 +200,22 @@ class DatabaseSeeder extends Seeder
                 'slug' => 'streaming',
                 'name' => 'Streaming Video',
                 'color' => '#06b6d4',
-                'domain_patterns' => ['*.youtube.com', '*.googlevideo.com', '*.netflix.com', '*.twitch.tv', '*.vidio.com'],
+                'domain_patterns' => [
+                    '*.youtube.com',
+                    '*.googlevideo.com',
+                    'youtubei.googleapis.com',
+                    '*.ytimg.com',
+                    '*.youtu.be',
+                    '*.netflix.com',
+                    '*.nflxvideo.net',
+                    '*.twitch.tv',
+                    '*.ttvnw.net',
+                    '*.vidio.com',
+                    '*.bilibili.tv',
+                    '*.disneyplus.com',
+                    '*.wetv.vip',
+                    '*.iq.com',
+                ],
                 'firewall_rule_comment' => 'netwatch-cat-streaming',
                 'is_system' => true,
             ],
@@ -142,14 +223,28 @@ class DatabaseSeeder extends Seeder
                 'slug' => 'lainnya',
                 'name' => 'Lainnya / Kerja',
                 'color' => '#10b981',
-                'domain_patterns' => ['*.google.com', '*.github.com', '*.slack.com', '*.zoom.us'],
+                'domain_patterns' => [
+                    '*.google.com',
+                    '*.github.com',
+                    '*.slack.com',
+                    '*.zoom.us',
+                    '*.whatsapp.com',
+                    '*.whatsapp.net',
+                    '*.telegram.org',
+                ],
                 'firewall_rule_comment' => 'netwatch-cat-other',
                 'is_system' => true,
             ],
         ];
+    }
 
+    /**
+     * @return array<string, ServiceCategory>
+     */
+    private function seedCategories(): array
+    {
         $result = [];
-        foreach ($defs as $def) {
+        foreach (self::defaultCategoryDefinitions() as $def) {
             $result[$def['slug']] = ServiceCategory::updateOrCreate(['slug' => $def['slug']], $def);
         }
 

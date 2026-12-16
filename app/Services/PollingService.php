@@ -74,7 +74,12 @@ class PollingService
             // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
             $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
             $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
-            $this->syncDomainActivities($router, $connections, $dnsCache, $devicesByIp, $now);
+            if ($addressLists !== null) {
+                $this->syncAddressListDnsBypass($router, $addressLists, $devicesByIp, $now);
+            }
+            $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
+            $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
+            $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
             $this->pollIspTargets($router, $now);
 
             $this->alerts->evaluate($router->fresh());
@@ -145,7 +150,7 @@ class PollingService
      * @param  array<int, array{ip: string, mac: ?string, hostname: ?string, active: bool}>  $dhcpLeases
      * @param  array<int, array{ip: string, mac: ?string, complete: bool}>  $arpEntries
      * @param  array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>  $queues
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @return array<string, Device>
      */
     private function syncDevices(
@@ -252,7 +257,7 @@ class PollingService
     /**
      * Estimate live bandwidth from active firewall connections for devices that have no Simple Queue counter.
      *
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>  $queues
      * @param  array<string, Device>  $devicesByIp
      */
@@ -375,21 +380,36 @@ class PollingService
         }
     }
 
+    private function isPublicIpv4(string $ip): bool
+    {
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+
     /**
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<string, string>  $dnsCache
+     * @param  array<string, string>  $categoryIpMap
      * @param  array<string, Device>  $devicesByIp
      */
     private function syncDomainActivities(
         Router $router,
         array $connections,
         array $dnsCache,
+        array $categoryIpMap,
         array $devicesByIp,
         Carbon $now,
     ): void {
         $categories = ServiceCategory::query()->where('is_active', true)->get();
-        $largeDownloadCategory = $categories->firstWhere('slug', 'download-besar');
+        $categoriesBySlug = $categories->keyBy('slug');
+        $largeDownloadCategory = $categoriesBySlug->get('download-besar');
         $largeBytesThreshold = (int) config('netwatch.large_download_bytes_threshold', 50 * 1024 * 1024);
+        $unmatchedMinBytes = (int) config('netwatch.unmatched_wan_min_bytes', 1024 * 1024);
+        $ptrEnabled = (bool) config('netwatch.ptr_lookup_enabled', false) && ! app()->runningUnitTests();
+        $ptrMaxLookups = max(0, (int) config('netwatch.ptr_max_lookups_per_poll', 2));
+        $ptrCache = $ptrEnabled ? (array) Cache::get('netwatch:ptr_cache', []) : [];
+        $ptrDirty = false;
+        $ptrLookups = 0;
+        $ptrDeadline = microtime(true) + 2.0;
         $interval = max(1, $router->polling_interval_seconds);
 
         // Group active connections by [device_id, domain] to aggregate per user + domain (FR-09).
@@ -400,15 +420,59 @@ class PollingService
                 continue;
             }
 
-            $domain = $conn['tls_host'] ?: ($dnsCache[$conn['dst_ip']] ?? null);
+            $dstIp = $conn['dst_ip'];
+            $dstPort = (int) $conn['dst_port'];
+            $proto = strtolower((string) ($conn['protocol'] ?? 'tcp'));
+            $isPublicDst = $this->isPublicIpv4($dstIp);
+            $connTotalBytes = $conn['rx_bytes'] + $conn['tx_bytes'];
+
+            $domain = ($conn['tls_host'] ?? null) ?: ($dnsCache[$dstIp] ?? null);
+            $forcedSlug = null;
             $unmonitored = false;
 
+            if ($domain === null && isset($categoryIpMap[$dstIp])) {
+                $forcedSlug = $categoryIpMap[$dstIp];
+                $domain = match ($forcedSlug) {
+                    'game-online' => '(game-https)',
+                    'streaming' => '(streaming-https)',
+                    'sosmed' => '(sosmed-https)',
+                    default => '(layanan-https)',
+                };
+            }
+
+            if ($domain === null && $isPublicDst && $connTotalBytes >= 100 * 1024 && $this->calculator->isGamePort($proto, $dstPort)) {
+                $forcedSlug = 'game-online';
+                $domain = "game-{$proto}:{$dstPort}";
+            }
+
+            if ($domain === null && $isPublicDst) {
+                $domain = $this->calculator->matchKnownServiceCidr($dstIp);
+            }
+
+            if ($domain === null && $ptrEnabled && $isPublicDst && $connTotalBytes >= 512 * 1024) {
+                if (array_key_exists($dstIp, $ptrCache)) {
+                    $domain = $ptrCache[$dstIp] ?: null;
+                } elseif ($ptrLookups < $ptrMaxLookups && microtime(true) < $ptrDeadline) {
+                    $ptrLookups++;
+                    $resolved = @gethostbyaddr($dstIp);
+                    $host = (is_string($resolved) && $resolved !== '' && $resolved !== $dstIp)
+                        ? strtolower(rtrim($resolved, '.'))
+                        : '';
+                    $ptrCache[$dstIp] = $host;
+                    $ptrDirty = true;
+                    $domain = $host !== '' ? $host : null;
+                }
+            }
+
             if ($domain === null) {
-                if (! $device->dns_bypass_suspected) {
+                if ($device->dns_bypass_suspected) {
+                    $domain = '(domain tidak terpantau)';
+                    $unmonitored = true;
+                } elseif ($isPublicDst && $connTotalBytes >= $unmatchedMinBytes) {
+                    $domain = '(trafik-ip-langsung)';
+                } else {
                     continue;
                 }
-                $domain = '(domain tidak terpantau)';
-                $unmonitored = true;
             }
 
             // Record only domain host, never URL path/query (FR-09 privacy).
@@ -419,13 +483,24 @@ class PollingService
                 $grouped[$key] = [
                     'device' => $device,
                     'domain' => $domain,
+                    'forced_slug' => $forcedSlug,
                     'unmonitored' => $unmonitored,
                     'rx_bytes' => 0,
                     'tx_bytes' => 0,
                 ];
+            } elseif ($grouped[$key]['forced_slug'] === null && $forcedSlug !== null) {
+                $grouped[$key]['forced_slug'] = $forcedSlug;
             }
             $grouped[$key]['rx_bytes'] += $conn['rx_bytes'];
             $grouped[$key]['tx_bytes'] += $conn['tx_bytes'];
+        }
+
+        if ($ptrDirty) {
+            // shortcut: cap PTR cache at 4000 IPs in Laravel cache; move to DB table if >20 routers.
+            if (count($ptrCache) > 4000) {
+                $ptrCache = array_slice($ptrCache, -4000, null, true);
+            }
+            Cache::put('netwatch:ptr_cache', $ptrCache, now()->addHours(24));
         }
 
         // Preload active sessions in a single query to avoid N+1 lookups per domain.
@@ -448,11 +523,16 @@ class PollingService
             $rxBps = $this->calculator->calculateBps($rxDelta, $interval);
             $txBps = $this->calculator->calculateBps($txDelta, $interval);
 
-            // Detect "download besar" by connection size/rate rather than domain name alone (FR-08).
+            // Match explicit service category first; only promote generic/unclassified traffic to "Download Besar" (FR-08).
             $totalBytes = max($item['rx_bytes'] + $item['tx_bytes'], $session ? ($session->rx_bytes + $session->tx_bytes) : 0);
-            $category = ($largeDownloadCategory && ($totalBytes >= $largeBytesThreshold || $rxBps >= 20_000_000))
-                ? $largeDownloadCategory
+            $matchedCategory = $item['forced_slug'] !== null
+                ? ($categoriesBySlug->get($item['forced_slug']) ?? $this->calculator->matchDomainCategory($domain, $categories))
                 : $this->calculator->matchDomainCategory($domain, $categories);
+
+            $isGenericCategory = $matchedCategory === null || $matchedCategory->slug === 'lainnya';
+            $category = ($largeDownloadCategory && $isGenericCategory && ($totalBytes >= $largeBytesThreshold || $rxBps >= 20_000_000))
+                ? $largeDownloadCategory
+                : $matchedCategory;
 
             if ($session) {
                 $session->update([
@@ -580,7 +660,7 @@ class PollingService
     /**
      * Detect per-device DNS bypass directly from active connection destinations (Port 53/853/known DoH).
      *
-     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>  $connections
+     * @param  array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>  $connections
      * @param  array<string, Device>  $devicesByIp
      */
     private function detectConnectionDnsBypass(
@@ -590,6 +670,7 @@ class PollingService
         Carbon $now,
     ): void {
         $knownDohIps = config('netwatch.doh_server_ips', ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112']);
+        $trustedDns = array_fill_keys(config('netwatch.trusted_dns_servers', []), true);
 
         foreach ($connections as $conn) {
             // Skip router's own upstream DNS queries and non-LAN source IPs.
@@ -597,9 +678,12 @@ class PollingService
                 continue;
             }
 
+            $device = $devicesByIp[$conn['src_ip']] ?? null;
+            $isTrustedDnsResolver = isset($trustedDns[$conn['src_ip']]) || ($device !== null && $device->is_protected);
+
             $bypassType = match (true) {
                 $conn['dst_port'] === 853 => DnsBypassEvent::TYPE_DOT,
-                $conn['dst_port'] === 53 && $conn['dst_ip'] !== $router->host => DnsBypassEvent::TYPE_PUBLIC_DNS,
+                $conn['dst_port'] === 53 && $conn['dst_ip'] !== $router->host && ! $isTrustedDnsResolver => DnsBypassEvent::TYPE_PUBLIC_DNS,
                 $conn['dst_port'] === 443 && in_array($conn['dst_ip'], $knownDohIps, true) => DnsBypassEvent::TYPE_DOH,
                 default => null,
             };
@@ -608,7 +692,6 @@ class PollingService
                 continue;
             }
 
-            $device = $devicesByIp[$conn['src_ip']] ?? null;
             $this->recordDnsBypass(
                 $router,
                 $device,
@@ -620,6 +703,143 @@ class PollingService
                 increment: true,
             );
         }
+    }
+
+    /**
+     * Record per-device DoH/DoT bypass offenders captured by MikroTik firewall address-list (nw-dns-bypass).
+     *
+     * @param  array<string, array<int, string>>  $addressLists
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function syncAddressListDnsBypass(
+        Router $router,
+        array $addressLists,
+        array $devicesByIp,
+        Carbon $now,
+    ): void {
+        $trustedDns = array_fill_keys(config('netwatch.trusted_dns_servers', []), true);
+
+        foreach ($addressLists[RouterOsV6Client::DNS_BYPASS_LIST_NAME] ?? [] as $ip) {
+            if ($ip === $router->host || isset($trustedDns[$ip]) || ! $this->isPrivateLanIp($ip)) {
+                continue;
+            }
+
+            $device = $devicesByIp[$ip] ?? null;
+            if ($device !== null && $device->is_protected) {
+                continue;
+            }
+
+            $this->recordDnsBypass(
+                $router,
+                $device,
+                $ip,
+                DnsBypassEvent::TYPE_DOH,
+                'MikroTik DoH/DoT Filter (nw-dns-bypass)',
+                1,
+                $now,
+                increment: false,
+            );
+        }
+    }
+
+    /**
+     * Maintain a shared 24h rolling IP -> domain cache across all routers so short-TTL DNS records
+     * and lookups resolved through a central office DNS server remain visible on every router.
+     *
+     * @param  array<string, string>  $freshDnsCache
+     * @return array<string, string>
+     */
+    private function mergeSharedDnsCache(array $freshDnsCache): array
+    {
+        $nowTs = time();
+        $cutoff = $nowTs - 86400;
+        $maxEntries = max(500, (int) config('netwatch.shared_dns_cache_max_entries', 10000));
+
+        /** @var array<string, array{d: string, t: int}> $stored */
+        $stored = (array) Cache::get('netwatch:shared_dns_cache', []);
+        $dirty = false;
+
+        foreach ($stored as $ip => $entry) {
+            if (! is_array($entry) || ($entry['t'] ?? 0) < $cutoff) {
+                unset($stored[$ip]);
+                $dirty = true;
+            }
+        }
+
+        foreach ($freshDnsCache as $ip => $domain) {
+            if ($ip === '' || $domain === '') {
+                continue;
+            }
+            $stored[$ip] = ['d' => $domain, 't' => $nowTs];
+            $dirty = true;
+        }
+
+        if ($dirty) {
+            // shortcut: single rolling Laravel cache entry capped at 10k IPs; move to Redis/DB table if >20 routers.
+            if (count($stored) > $maxEntries) {
+                uasort($stored, static fn (array $a, array $b): int => ($b['t'] ?? 0) <=> ($a['t'] ?? 0));
+                $stored = array_slice($stored, 0, $maxEntries, true);
+            }
+            Cache::put('netwatch:shared_dns_cache', $stored, now()->addHours(24));
+        }
+
+        $flat = [];
+        foreach ($stored as $ip => $entry) {
+            $flat[$ip] = (string) $entry['d'];
+        }
+
+        return $flat;
+    }
+
+    /**
+     * Merge MikroTik TLS-SNI category address-lists (nw-cat-game/streaming/sosmed) across routers with a 2h rolling TTL.
+     *
+     * @param  array<string, array<int, string>>|null  $addressLists
+     * @return array<string, string>
+     */
+    private function mergeSharedCategoryIps(?array $addressLists): array
+    {
+        $nowTs = time();
+        $cutoff = $nowTs - 7200;
+
+        /** @var array<string, array{s: string, t: int}> $stored */
+        $stored = (array) Cache::get('netwatch:shared_cat_ips', []);
+        $dirty = false;
+
+        foreach ($stored as $ip => $entry) {
+            if (! is_array($entry) || ($entry['t'] ?? 0) < $cutoff) {
+                unset($stored[$ip]);
+                $dirty = true;
+            }
+        }
+
+        if ($addressLists !== null) {
+            // Apply reverse priority so game-online > streaming > sosmed when an IP matches multiple lists.
+            foreach (array_reverse(RouterOsV6Client::CATEGORY_LISTS, true) as $slug => $listName) {
+                foreach ($addressLists[$listName] ?? [] as $ip) {
+                    if ($ip === '') {
+                        continue;
+                    }
+                    $stored[$ip] = ['s' => $slug, 't' => $nowTs];
+                    $dirty = true;
+                }
+            }
+        }
+
+        if ($dirty) {
+            if (count($stored) > 5000) {
+                uasort($stored, static fn (array $a, array $b): int => ($b['t'] ?? 0) <=> ($a['t'] ?? 0));
+                $stored = array_slice($stored, 0, 5000, true);
+            }
+            Cache::put('netwatch:shared_cat_ips', $stored, now()->addHours(2));
+        }
+
+        $flat = [];
+        foreach ($stored as $ip => $entry) {
+            $flat[$ip] = (string) $entry['s'];
+        }
+
+        return $flat;
     }
 
     private function recordDnsBypass(
@@ -698,8 +918,9 @@ class PollingService
     private function safeFetchAddressLists(Router $router): ?array
     {
         $lists = array_merge(
-            [RouterOsV6Client::BLOCK_LIST_NAME],
+            [RouterOsV6Client::BLOCK_LIST_NAME, RouterOsV6Client::DNS_BYPASS_LIST_NAME],
             array_values(RouterOsV6Client::PROFILE_LISTS),
+            array_values(RouterOsV6Client::CATEGORY_LISTS),
         );
 
         try {

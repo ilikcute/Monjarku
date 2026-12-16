@@ -449,3 +449,105 @@ it('reconciles blocked and access_profile states two-way from MikroTik address-l
     expect($pausedWorkHours->fresh()->access_profile_schedule)->toBe(Device::SCHEDULE_WORK_HOURS);
     expect($pausedWorkHours->fresh()->access_profile_enforced)->toBeFalse();
 });
+
+it('classifies game ports, MikroTik TLS category lists, shared cross-router DNS, and protects large Game/Streaming from Download Besar hijack', function () {
+    Queue::fake();
+
+    $game = ServiceCategory::create(['slug' => 'game-online', 'name' => 'Game Online', 'color' => '#ef4444', 'domain_patterns' => ['*.moonton.com', '*.steamcontent.com'], 'is_active' => true]);
+    $stream = ServiceCategory::create(['slug' => 'streaming', 'name' => 'Streaming Video', 'color' => '#06b6d4', 'domain_patterns' => ['youtubei.googleapis.com'], 'is_active' => true]);
+    $download = ServiceCategory::create(['slug' => 'download-besar', 'name' => 'Download Besar', 'color' => '#8b5cf6', 'domain_patterns' => [], 'is_active' => true]);
+    ServiceCategory::create(['slug' => 'lainnya', 'name' => 'Lainnya', 'color' => '#10b981', 'domain_patterns' => [], 'is_active' => true]);
+
+    $routerA = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+    $routerB = makeRouter(['name' => 'MikroTik 237', 'host' => '172.31.253.237']);
+
+    // Router A resolves youtubei.googleapis.com in DNS cache and sees a Steam TLS IP in nw-cat-game.
+    $mockA = Mockery::mock(MikroTikClient::class);
+    $mockA->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mockA->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mockA->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mockA->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mockA->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mockA->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mockA->shouldReceive('fetchDnsCache')->andReturn(['142.250.199.10' => 'youtubei.googleapis.com']);
+    $mockA->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mockA->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'nw-dns-bypass' => [],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+        'nw-cat-game' => ['155.133.248.34'],
+        'nw-cat-streaming' => [],
+        'nw-cat-sosmed' => [],
+    ]);
+    $mockA->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mockA);
+    app(PollingService::class)->pollRouter($routerA);
+
+    // Router B has EMPTY DNS cache (internal AD DNS topology) yet receives 80MB YouTube, TLS game IP, UDP game port, and 80MB generic IP.
+    $protectedDns = Device::create([
+        'router_id' => $routerB->id,
+        'ip_address' => '192.168.25.246',
+        'hostname' => 'AD-DNS',
+        'is_protected' => true,
+        'is_online' => true,
+    ]);
+
+    $mockB = Mockery::mock(MikroTikClient::class);
+    $mockB->shouldReceive('fetchResource')->andReturn(['cpu_load' => 3, 'memory_used_mb' => 50, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mockB->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mockB->shouldReceive('fetchDhcpLeases')->andReturn([
+        ['ip' => '192.168.48.50', 'mac' => 'AA:BB:CC:00:00:50', 'hostname' => 'HP-GAMER', 'active' => true],
+        ['ip' => '192.168.48.51', 'mac' => 'AA:BB:CC:00:00:51', 'hostname' => 'HP-DOH', 'active' => true],
+    ]);
+    $mockB->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mockB->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mockB->shouldReceive('fetchActiveConnections')->andReturn([
+        // 80 MB YouTube resolved via Router A's shared DNS cache -> MUST stay Streaming Video (not Download Besar!)
+        ['src_ip' => '192.168.48.50', 'dst_ip' => '142.250.199.10', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 80_000_000, 'tx_bytes' => 1_000_000],
+        // 90 MB HTTPS Steam IP captured by nw-cat-game TLS list -> MUST stay Game Online
+        ['src_ip' => '192.168.48.50', 'dst_ip' => '155.133.248.34', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 90_000_000, 'tx_bytes' => 1_000_000],
+        // Direct-IP Mobile Legends UDP 30001 -> MUST map to Game Online via game-port fallback
+        ['src_ip' => '192.168.48.50', 'dst_ip' => '47.245.10.22', 'dst_port' => 30001, 'protocol' => 'udp', 'rx_bytes' => 12_000_000, 'tx_bytes' => 3_000_000],
+        // 80 MB unknown direct IP -> SHOULD promote to Download Besar
+        ['src_ip' => '192.168.48.50', 'dst_ip' => '198.51.100.88', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 80_000_000, 'tx_bytes' => 500_000],
+        // Protected internal DNS server querying root port 53 -> MUST NOT trigger DNS bypass
+        ['src_ip' => '192.168.25.246', 'dst_ip' => '198.41.0.4', 'dst_port' => 53, 'protocol' => 'udp', 'rx_bytes' => 500, 'tx_bytes' => 200],
+    ]);
+    $mockB->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mockB->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mockB->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'nw-dns-bypass' => ['192.168.48.51', '192.168.25.246'],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+        'nw-cat-game' => [],
+        'nw-cat-streaming' => [],
+        'nw-cat-sosmed' => [],
+    ]);
+    $mockB->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 11.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mockB);
+    app(PollingService::class)->pollRouter($routerB);
+
+    $ytAct = DomainActivity::where('router_id', $routerB->id)->where('domain', 'youtubei.googleapis.com')->first();
+    expect($ytAct)->not->toBeNull();
+    expect($ytAct->service_category_id)->toBe($stream->id);
+
+    $tlsGameAct = DomainActivity::where('router_id', $routerB->id)->where('domain', '(game-https)')->first();
+    expect($tlsGameAct)->not->toBeNull();
+    expect($tlsGameAct->service_category_id)->toBe($game->id);
+
+    $udpGameAct = DomainActivity::where('router_id', $routerB->id)->where('domain', 'game-udp:30001')->first();
+    expect($udpGameAct)->not->toBeNull();
+    expect($udpGameAct->service_category_id)->toBe($game->id);
+
+    $bigGeneric = DomainActivity::where('router_id', $routerB->id)->where('domain', '(trafik-ip-langsung)')->first();
+    expect($bigGeneric)->not->toBeNull();
+    expect($bigGeneric->service_category_id)->toBe($download->id);
+
+    // Protected AD DNS server must not be flagged, while HP-DOH from nw-dns-bypass must be flagged.
+    expect(DnsBypassEvent::where('source_ip', '192.168.25.246')->exists())->toBeFalse();
+    expect($protectedDns->fresh()->dns_bypass_suspected)->toBeFalse();
+    expect(DnsBypassEvent::where('source_ip', '192.168.48.51')->exists())->toBeTrue();
+    expect(Device::where('ip_address', '192.168.48.51')->first()->dns_bypass_suspected)->toBeTrue();
+});

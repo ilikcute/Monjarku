@@ -39,9 +39,9 @@ interface MikroTikClient
     public function fetchSimpleQueues(Router $router): array;
 
     /**
-     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host: ?string}>
+     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>
      */
-    public function fetchActiveConnections(Router $router, int $limit = 500): array;
+    public function fetchActiveConnections(Router $router, int $limit = 2000): array;
 
     /**
      * Map destination IP address -> domain name from RouterOS DNS cache.

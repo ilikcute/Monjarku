@@ -90,6 +90,11 @@ class BandwidthCalculator
             return null;
         }
 
+        // WhatsApp media CDN runs on *.fbcdn.net; keep WhatsApp under Lainnya / Kerja instead of Media Sosial.
+        if (str_starts_with($normalized, 'whatsapp')) {
+            return $categories->firstWhere('slug', 'lainnya');
+        }
+
         foreach ($categories as $category) {
             if (! $category->is_active || empty($category->domain_patterns)) {
                 continue;
@@ -118,5 +123,96 @@ class BandwidthCalculator
         }
 
         return $domain === $pattern;
+    }
+
+    /** @var array<string, array<int, array{0: int, 1: int}>> */
+    public const DEFAULT_GAME_PORTS = [
+        'udp' => [
+            [5000, 5059],
+            [5062, 5221],
+            [5224, 5227],
+            [5231, 5241],
+            [5243, 5500],
+            [7000, 8800],
+            [10000, 10500],
+            [17000, 18500],
+            [27000, 27050],
+            [30000, 30200],
+        ],
+        'tcp' => [
+            [5000, 5059],
+            [5062, 5221],
+            [5224, 5227],
+            [5231, 5241],
+            [5243, 5500],
+            [9000, 9030],
+            [10000, 10500],
+            [27014, 27050],
+            [30000, 30200],
+        ],
+    ];
+
+    /** @var array<string, string> */
+    public const DEFAULT_SERVICE_CIDRS = [
+        '149.154.160.0/20' => 'telegram.org',
+        '91.108.4.0/22' => 'telegram.org',
+        '91.108.8.0/22' => 'telegram.org',
+        '91.108.56.0/22' => 'telegram.org',
+    ];
+
+    /**
+     * Check whether a connection protocol + destination port belongs to known online game server port ranges.
+     */
+    public function isGamePort(string $protocol, int $port): bool
+    {
+        if ($port <= 0) {
+            return false;
+        }
+
+        $proto = strtolower(trim($protocol));
+        $defaultRanges = self::DEFAULT_GAME_PORTS[$proto] ?? [];
+        $ranges = app()->bound('config')
+            ? config("netwatch.game_ports.{$proto}", $defaultRanges)
+            : $defaultRanges;
+
+        foreach ($ranges as $range) {
+            if (is_array($range) && count($range) === 2 && $port >= (int) $range[0] && $port <= (int) $range[1]) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Match a public IPv4 address against configured direct-IP service CIDRs (e.g. Telegram datacenters).
+     */
+    public function matchKnownServiceCidr(string $ip): ?string
+    {
+        $ipLong = ip2long($ip);
+        if ($ipLong === false) {
+            return null;
+        }
+
+        $cidrs = app()->bound('config')
+            ? config('netwatch.known_service_cidrs', self::DEFAULT_SERVICE_CIDRS)
+            : self::DEFAULT_SERVICE_CIDRS;
+
+        foreach ($cidrs as $cidr => $label) {
+            [$subnet, $bits] = array_pad(explode('/', (string) $cidr), 2, '32');
+            $subnetLong = ip2long($subnet);
+            $prefix = (int) $bits;
+
+            if ($subnetLong === false || $prefix < 0 || $prefix > 32) {
+                continue;
+            }
+
+            $mask = $prefix === 0 ? 0 : (~((1 << (32 - $prefix)) - 1));
+            if (($ipLong & $mask) === ($subnetLong & $mask)) {
+                return (string) $label;
+            }
+        }
+
+        return null;
     }
 }
