@@ -101,6 +101,7 @@ class RouterControlService
             }
 
             $device->update([
+                'queue_name' => null,
                 'bandwidth_limit_up' => null,
                 'bandwidth_limit_down' => null,
             ]);

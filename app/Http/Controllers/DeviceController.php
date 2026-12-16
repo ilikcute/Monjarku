@@ -124,10 +124,14 @@ class DeviceController extends Controller
             'is_protected' => $device->is_protected,
         ];
 
-        $device->update([
+        $updates = [
             'custom_label' => $data['custom_label'] ?: null,
             'is_protected' => $data['is_protected'],
-        ]);
+        ];
+        if ($data['is_protected']) {
+            $updates['dns_bypass_suspected'] = false;
+        }
+        $device->update($updates);
 
         $this->audit->record(
             actor: $request->user(),

@@ -18,6 +18,8 @@ use App\Services\PollingService;
 use App\Services\RouterControlService;
 use Illuminate\Support\Facades\Queue;
 
+use function Pest\Laravel\actingAs;
+
 function makeRouter(array $overrides = []): Router
 {
     return Router::create(array_merge([
@@ -578,7 +580,16 @@ it('syncs MikroTik Simple Queue group membership onto devices and protects manua
     $mock->shouldReceive('fetchInterfaces')->andReturn([]);
     $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
     $mock->shouldReceive('fetchArpEntries')->andReturn([]);
-    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([
+        [
+            'name' => '1.1 VIP & Manager',
+            'target_ip' => '192.168.25.189',
+            'rx_bytes' => 1000,
+            'tx_bytes' => 500,
+            'max_limit_up' => '35M',
+            'max_limit_down' => '140M',
+        ],
+    ]);
     $mock->shouldReceive('lastQueueGroups')->andReturn([
         '192.168.25.182' => '1.1 VIP & Server',
         '192.168.25.189' => '1.1 VIP & Manager',
@@ -606,4 +617,156 @@ it('syncs MikroTik Simple Queue group membership onto devices and protects manua
     $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
     expect(fn () => app(RouterControlService::class)->removeBandwidthLimit($admin, $manualSingle->fresh()))
         ->toThrow(DomainException::class);
+});
+
+it('refreshes existing DoH bypass events hourly from nw-dns-bypass, auto-clears stale flags after 24h, and clears flag when device is protected', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+    $activeOffender = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.182',
+        'is_online' => true,
+        'dns_bypass_suspected' => true,
+    ]);
+    $oldEvent = DnsBypassEvent::create([
+        'router_id' => $router->id,
+        'device_id' => $activeOffender->id,
+        'source_ip' => '192.168.25.182',
+        'bypass_type' => DnsBypassEvent::TYPE_DOH,
+        'target_info' => '1.1.1.1:443',
+        'hit_count' => 22,
+        'first_detected_at' => now()->subDays(5),
+        'last_detected_at' => now()->subDays(2),
+    ]);
+
+    $reformedDevice = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.190',
+        'is_online' => true,
+        'dns_bypass_suspected' => true,
+    ]);
+    DnsBypassEvent::create([
+        'router_id' => $router->id,
+        'device_id' => $reformedDevice->id,
+        'source_ip' => '192.168.25.190',
+        'bypass_type' => DnsBypassEvent::TYPE_DOH,
+        'target_info' => '1.1.1.1:443',
+        'hit_count' => 3,
+        'first_detected_at' => now()->subDays(4),
+        'last_detected_at' => now()->subDays(2),
+    ]);
+
+    $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('lastQueueGroups')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'netwatch-blocked' => [],
+        'nw-dns-bypass' => ['192.168.25.182'],
+        'netwatch-block-game-sosmed' => [],
+        'netwatch-only-chat-google' => [],
+        'nw-cat-game' => [],
+        'nw-cat-streaming' => [],
+        'nw-cat-sosmed' => [],
+    ]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    // 1st poll: refreshes 192.168.25.182 (22 -> 23) and auto-clears stale 192.168.25.190 (>24h old).
+    app(PollingService::class)->pollRouter($router);
+    expect($oldEvent->fresh()->hit_count)->toBe(23);
+    expect($oldEvent->fresh()->last_detected_at->isToday())->toBeTrue();
+    expect($activeOffender->fresh()->dns_bypass_suspected)->toBeTrue();
+    expect($reformedDevice->fresh()->dns_bypass_suspected)->toBeFalse();
+
+    // 2nd immediate poll: must NOT double-increment within the same 55-minute window.
+    app(PollingService::class)->pollRouter($router->fresh());
+    expect($oldEvent->fresh()->hit_count)->toBe(23);
+
+    // Marking the device protected via controller clears dns_bypass_suspected immediately.
+    $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
+    actingAs($admin)
+        ->patch("/devices/{$activeOffender->id}", ['custom_label' => 'MGR EDP LIKIN', 'is_protected' => true])
+        ->assertRedirect();
+    expect($activeOffender->fresh()->is_protected)->toBeTrue();
+    expect($activeOffender->fresh()->dns_bypass_suspected)->toBeFalse();
+});
+
+it('clears stale single-host queue limits when removed on MikroTik and preserves them when queue read fails', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+    $stale = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.53',
+        'is_online' => true,
+        'queue_name' => 'netwatch-192.168.25.53',
+        'bandwidth_limit_up' => '1M',
+        'bandwidth_limit_down' => '1M',
+    ]);
+    $kept = Device::create([
+        'router_id' => $router->id,
+        'ip_address' => '192.168.25.88',
+        'is_online' => true,
+        'queue_name' => 'netwatch-192.168.25.88',
+        'bandwidth_limit_up' => '2M',
+        'bandwidth_limit_down' => '5M',
+    ]);
+
+    // 1. Transient failure fetching queues must NOT wipe DB limits.
+    $failMock = Mockery::mock(RouterOsV6Client::class);
+    $failMock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $failMock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $failMock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $failMock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $failMock->shouldReceive('fetchSimpleQueues')->andThrow(new RuntimeException('timeout'));
+    $failMock->shouldReceive('lastQueueGroups')->andReturn(null);
+    $failMock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $failMock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $failMock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $failMock->shouldReceive('fetchAddressListIps')->andReturn([]);
+    $failMock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $failMock);
+
+    app(PollingService::class)->pollRouter($router);
+    expect($stale->fresh()->bandwidth_limit_down)->toBe('1M');
+    expect($kept->fresh()->bandwidth_limit_down)->toBe('5M');
+
+    // 2. Successful poll with only .88 queued clears stale .53 limit while keeping .88 intact.
+    $okMock = Mockery::mock(RouterOsV6Client::class);
+    $okMock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 2, 'memory_used_mb' => 60, 'memory_total_mb' => 1024, 'uptime' => '1d', 'version' => '6.49.24']);
+    $okMock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $okMock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $okMock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $okMock->shouldReceive('fetchSimpleQueues')->andReturn([
+        [
+            'name' => 'netwatch-192.168.25.88',
+            'target_ip' => '192.168.25.88',
+            'rx_bytes' => 5000,
+            'tx_bytes' => 1000,
+            'max_limit_up' => '2M',
+            'max_limit_down' => '5M',
+        ],
+    ]);
+    $okMock->shouldReceive('lastQueueGroups')->andReturn([]);
+    $okMock->shouldReceive('fetchActiveConnections')->andReturn([]);
+    $okMock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $okMock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $okMock->shouldReceive('fetchAddressListIps')->andReturn([]);
+    $okMock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $okMock);
+
+    app(PollingService::class)->pollRouter($router->fresh());
+    expect($stale->fresh()->queue_name)->toBeNull();
+    expect($stale->fresh()->bandwidth_limit_up)->toBeNull();
+    expect($stale->fresh()->bandwidth_limit_down)->toBeNull();
+    expect($kept->fresh()->queue_name)->toBe('netwatch-192.168.25.88');
+    expect($kept->fresh()->bandwidth_limit_down)->toBe('5M');
 });

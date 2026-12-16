@@ -48,7 +48,7 @@ class PollingService
             // Sub-collectors fail gracefully so device discovery still works even if a RouterOS feature isn't configured yet.
             $dhcpLeases = $this->safeFetch($router, 'dhcp_leases', fn () => $this->client->fetchDhcpLeases($router));
             $arpEntries = $this->safeFetch($router, 'arp_entries', fn () => $this->client->fetchArpEntries($router));
-            $queues = $this->safeFetch($router, 'simple_queues', fn () => $this->client->fetchSimpleQueues($router));
+            $queues = $this->safeFetchSimpleQueues($router);
             $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
             $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
             $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
@@ -66,22 +66,25 @@ class PollingService
             ]);
 
             $this->recordInterfaceMetrics($router, $interfaces, $now);
-            $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues, $connections, $now);
+            $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues ?? [], $connections, $now);
             if ($addressLists !== null) {
                 $this->syncAddressListStates($router, $addressLists, $devicesByIp);
             }
-            $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
+            if ($queues !== null) {
+                $this->recordDeviceQueueMetrics($router, $queues, $devicesByIp, $now);
+            }
             $queueGroups = $this->client instanceof RouterOsV6Client ? $this->client->lastQueueGroups($router) : null;
             if ($queueGroups !== null) {
                 $this->syncSimpleQueueGroups($router, $queueGroups, $devicesByIp);
             }
-            $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues, $devicesByIp, $now);
+            $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues ?? [], $devicesByIp, $now);
             // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
             $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
             $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
             if ($addressLists !== null) {
                 $this->syncAddressListDnsBypass($router, $addressLists, $devicesByIp, $now);
             }
+            $this->clearStaleDnsBypassFlags($router, $addressLists, $devicesByIp, $now);
             $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
             $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
             $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
@@ -189,9 +192,10 @@ class PollingService
         // Discover host Simple Queues (/32) and active private LAN src_ips so all active office clients appear.
         foreach ($queues as $queue) {
             $ip = $queue['target_ip'];
+            $queueHost = str_starts_with(strtolower($queue['name']), 'netwatch-') ? null : $queue['name'];
             $merged[$ip] = [
                 'mac' => $merged[$ip]['mac'] ?? null,
-                'hostname' => $merged[$ip]['hostname'] ?? $queue['name'],
+                'hostname' => $merged[$ip]['hostname'] ?? $queueHost,
                 'online' => ($merged[$ip]['online'] ?? false) || ($queue['rx_bytes'] > 0 || $queue['tx_bytes'] > 0),
             ];
         }
@@ -383,6 +387,22 @@ class PollingService
                 ]);
             }
         }
+
+        // Clear stale single-host Simple Queue limits removed directly on MikroTik.
+        $activeQueuedIps = array_values(array_unique(array_column($queues, 'target_ip')));
+
+        Device::query()
+            ->where('router_id', $router->id)
+            ->when($activeQueuedIps !== [], fn ($q) => $q->whereNotIn('ip_address', $activeQueuedIps))
+            ->where(fn ($q) => $q
+                ->whereNotNull('queue_name')
+                ->orWhereNotNull('bandwidth_limit_up')
+                ->orWhereNotNull('bandwidth_limit_down'))
+            ->update([
+                'queue_name' => null,
+                'bandwidth_limit_up' => null,
+                'bandwidth_limit_down' => null,
+            ]);
     }
 
     private function isPublicIpv4(string $ip): bool
@@ -774,7 +794,49 @@ class PollingService
                 1,
                 $now,
                 increment: false,
+                refreshHourly: true,
             );
+        }
+    }
+
+    /**
+     * Automatically clear dns_bypass_suspected on protected devices or devices with no bypass activity in 24h.
+     *
+     * @param  array<string, array<int, string>>|null  $addressLists
+     * @param  array<string, Device>  $devicesByIp
+     */
+    private function clearStaleDnsBypassFlags(
+        Router $router,
+        ?array $addressLists,
+        array &$devicesByIp,
+        Carbon $now,
+    ): void {
+        $liveBypassSet = array_fill_keys($addressLists[RouterOsV6Client::DNS_BYPASS_LIST_NAME] ?? [], true);
+        $recentBypassIps = array_fill_keys(
+            DnsBypassEvent::query()
+                ->where('router_id', $router->id)
+                ->where('last_detected_at', '>=', $now->copy()->subHours(24))
+                ->pluck('source_ip')
+                ->all(),
+            true
+        );
+
+        /** @var Collection<int, Device> $flaggedDevices */
+        $flaggedDevices = Device::query()
+            ->where('router_id', $router->id)
+            ->where('dns_bypass_suspected', true)
+            ->get();
+
+        foreach ($flaggedDevices as $device) {
+            $stillActive = ! $device->is_protected
+                && (isset($liveBypassSet[$device->ip_address]) || isset($recentBypassIps[$device->ip_address]));
+
+            if (! $stillActive) {
+                $device->update(['dns_bypass_suspected' => false]);
+                if (isset($devicesByIp[$device->ip_address])) {
+                    $devicesByIp[$device->ip_address]->dns_bypass_suspected = false;
+                }
+            }
         }
     }
 
@@ -887,6 +949,7 @@ class PollingService
         int $hits,
         Carbon $now,
         bool $increment = false,
+        bool $refreshHourly = false,
     ): void {
         $existing = DnsBypassEvent::query()
             ->where('router_id', $router->id)
@@ -895,10 +958,14 @@ class PollingService
             ->first();
 
         if ($existing) {
-            $newCount = $increment ? ($existing->hit_count + $hits) : max($existing->hit_count, $hits);
+            $hourlyDue = $refreshHourly
+                && ($existing->last_detected_at === null || $existing->last_detected_at->lte($now->copy()->subMinutes(55)));
+            $newCount = ($increment || $hourlyDue) ? ($existing->hit_count + $hits) : max($existing->hit_count, $hits);
+
             if ($newCount > $existing->hit_count) {
                 $existing->update([
                     'hit_count' => $newCount,
+                    'target_info' => $targetInfo ?: $existing->target_info,
                     'last_detected_at' => $now,
                 ]);
             }
@@ -943,6 +1010,22 @@ class PollingService
             Log::warning("NetWatch polling sub-collector [{$label}] gagal untuk router {$router->name}: {$e->getMessage()}");
 
             return [];
+        }
+    }
+
+    /**
+     * Returns null on error so two-way sync never clears DB queue limits when RouterOS read fails.
+     *
+     * @return array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>|null
+     */
+    private function safeFetchSimpleQueues(Router $router): ?array
+    {
+        try {
+            return $this->client->fetchSimpleQueues($router);
+        } catch (Throwable $e) {
+            Log::warning("NetWatch polling sub-collector [simple_queues] gagal untuk router {$router->name}: {$e->getMessage()}");
+
+            return null;
         }
     }
 
