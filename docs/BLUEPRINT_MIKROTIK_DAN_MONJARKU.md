@@ -213,7 +213,7 @@ flowchart TD
     R4 -- Tidak --> R5{"Port SMB/Ransomware\n135-139, 445 ke WAN?"}
     R5 -- Ya --> D5["DROP\n(Cegah Ransomware keluar)"]
     R5 -- Tidak --> R6{"Ada di Pola B\n(netwatch-only-chat-google)?"}
-    R6 -- Ya --> PB["JUMP ke Chain Pola B\n(53 Rule Whitelist Ketat + Fast-Accept >6KB)"]
+    R6 -- Ya --> PB["JUMP ke Chain Pola B\n(71 Rule Whitelist Ketat + Fast-Accept >6KB)"]
     R6 -- Tidak --> R7{"Ada di Pola A\n(netwatch-block-game-sosmed)?"}
     R7 -- Ya --> PA["JUMP ke Chain Pola A\n(37 Rule Blokir Game & Sosmed)"]
     R7 -- Tidak --> R8["ACCEPT established/related\n& DROP new tak diundang dari WAN"]
@@ -234,7 +234,7 @@ Ketiga router (`236`, `237`, `238`) memiliki dua custom chain firewall dengan su
      - **Game Online (`tls-host` + Port):** Mobile Legends/Moonton, Garena/Free Fire, PUBG, Roblox, Riot/Valorant, Steam, HoYoverse/Genshin, Epic Games + blokir rentang port UDP/TCP game (`5000–5500` kecuali port WA/FCM `5222, 5223, 5228, 5242`, `7000–8800`, `9000–9030`, `10000–10500`, `17000–18500`, `27000–27050`, `30000–30200`).
    - **Di akhir chain:** `return` (trafik lain seperti WhatsApp, Telegram, Google, web kantor tetap diizinkan).
 
-2. **Pola B — Chain `netwatch-only-chat-google` (53 Rule, Konsep *Whitelist Ketat*):**
+2. **Pola B — Chain `netwatch-only-chat-google` (71 Rule, Konsep *Whitelist Ketat*):**
    - **Cara kerja:** Hanya mengizinkan daftar tertentu, lalu **menolak semua sisanya**.
    - **Urutan aturan:**
      1. **Fast-accept HTTPS lanjutan (`>6 KB`):** `accept protocol=tcp dst-port=443 connection-state=established connection-bytes=6001-0` — koneksi yang sudah lolos handshake tidak lagi memindai 35 rule `tls-host` pada paket data berikutnya (menghemat ~60–80% beban CPU firewall).
@@ -244,7 +244,7 @@ Ketiga router (`236`, `237`, `238`) memiliki dua custom chain firewall dengan su
         - **WhatsApp:** `*.whatsapp.net`, `*.whatsapp.com`, `whatsapp.com`, `*wa.me`
         - **Telegram:** `*.telegram.org`, `telegram.org`, `*t.me`, `*.tdesktop.com`, `*.telesco.pe`
         - **Google (tanpa YouTube):** `*.google.com`, `google.com`, `*.google.co.id`, `google.co.id`, `*.gstatic.com`, `*.googleapis.com`, `*.googleusercontent.com`, `*.ggpht.com`, `*.gvt1.com`, `*.gvt2.com`, `*.pki.goog`, `*.digicert.com`
-        - **Web Kerja Tambahan:** **iLovePDF** (`*.ilovepdf.com`, `ilovepdf.com`, `*.iloveapi.com`), **IndoPaket** (`*.indopaket.co.id`, `indopaket.co.id`, `drr3ep4o5ez48.cloudfront.net`, `storage-indopaket.s3.ap-southeast-1.amazonaws.com`), **Indomaret** (`*.indomaret.co.id`, `indomaret.co.id`), **Shopee Help** (`help.shopee.co.id`, `cs.deo.shopeemobile.com`), **Linktree & Google Forms Shortlink** (`linktr.ee`, `*.linktr.ee`, `forms.gle`), dan aset CDN pendukung (`cdnjs.cloudflare.com`, `cdn.jsdelivr.net`).
+        - **Web Kerja Tambahan:** **iLovePDF** (`*.ilovepdf.com`, `ilovepdf.com`, `*.iloveapi.com`), **IndoPaket** (`*.indopaket.co.id`, `indopaket.co.id`, `drr3ep4o5ez48.cloudfront.net`, `storage-indopaket.s3.ap-southeast-1.amazonaws.com`), **Indomaret** (`*.indomaret.co.id`, `indomaret.co.id`), **Shopee Help** (`help.shopee.co.id`, `cs.deo.shopeemobile.com`), **Linktree & Google Forms Shortlink** (`linktr.ee`, `*.linktr.ee`, `forms.gle`), **Perbankan Indonesia** (`*.klikbca.com`, `klikbca.com`, `*.bca.co.id`, `*.bankmandiri.co.id`, `*.koprabymandiri.com`, `*.bri.co.id`, `*.bni.co.id`, `*.bnidirect.co.id`, `*.bankbsi.co.id`, `*.cimbniaga.co.id`, `*.octoclicks.co.id`, `*.permatabank.com`, `*.permatanet.com`, `*.danamon.co.id`, `*.ocbc.id`, `*.btn.co.id`, `*.maybank.co.id`, `*.bpddiy.co.id`), dan aset CDN pendukung (`cdnjs.cloudflare.com`, `cdn.jsdelivr.net`).
      4. **Penutup Ketat:** Reject semua domain HTTPS lain (`tls-host=*`), izinkan handshake/kelanjutan sesi TCP 443 yang sudah lolos di atas, lalu **DROP semua trafik internet lainnya**.
 
 ---
@@ -518,7 +518,7 @@ erDiagram
 | `traffic_metrics` | Metrik bandwidth interface per menit (raw, dihapus otomatis setelah `raw_retention_days` = 30 hari). |
 | `traffic_aggregates` | Ringkasan traffic per jam & per hari (disimpan `aggregate_retention_months` = 12 bulan untuk tren jangka panjang). |
 | `device_traffic_samples` | Sampel delta bandwidth per perangkat per menit (raw, retensi 30 hari). |
-| `service_categories` | Master kategori layanan (Streaming, Sosmed, Game Online, Download Besar, Lainnya) beserta pola domain wildcard (`*.youtube.com`, dll.). |
+| `service_categories` | Master kategori layanan (Streaming, Sosmed, Game Online, Download Besar, Antivirus, Perbankan, Lainnya) beserta pola domain wildcard (`*.youtube.com`, `*trendmicro*`, `*.klikbca.com`, dll.). |
 | `category_traffic_samples` | Sampel delta byte per kategori per menit untuk pie/bar chart bandwidth & laporan (raw, retensi 30 hari). |
 | `domain_activities` | Riwayat sesi akses per `[device_id, domain]` harian: `sample_targets` (3 IP tujuan terbesar jika tanpa domain), `rx_bytes`/`tx_bytes`, `last_snapshot_rx/tx_bytes`, rate `bps`, `started_at`, `last_seen_at`, `status` (`active`/`ended`). |
 | `dns_bypass_events` | Catatan pelanggaran/percobaan bypass DNS (`dot`, `doh`, `public_dns`) beserta `hit_count`, `first_detected_at`, `last_detected_at`. |

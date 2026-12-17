@@ -43,6 +43,20 @@ it('matches wildcard domain patterns and flags CDN domains', function () {
     expect($calc->matchDomainCategory('wildcard-dsa2.gfrbridge.trendmicro.com.edgekey.net', $withAv)?->slug)->toBe('antivirus');
     expect($calc->matchDomainCategory('trendmicro.com', $withAv)?->slug)->toBe('antivirus');
     expect($calc->domainMatchesPattern('google.com', '*trendmicro*'))->toBeFalse();
+
+    // Banking category matches KlikBCA & Indonesian banks without false-matching "webcast" (contains "bca")
+    $banking = new ServiceCategory([
+        'slug' => 'perbankan',
+        'name' => 'Perbankan',
+        'is_active' => true,
+        'domain_patterns' => ['*.klikbca.com', '*.bca.co.id', '*.bankmandiri.co.id', '*.bri.co.id', '*.bni.co.id'],
+    ]);
+    $withBank = $withAv->concat([$banking]);
+    expect($calc->matchDomainCategory('www.klikbca.com', $withBank)?->slug)->toBe('perbankan');
+    expect($calc->matchDomainCategory('ibank.klikbca.com', $withBank)?->slug)->toBe('perbankan');
+    expect($calc->matchDomainCategory('kopra.bankmandiri.co.id', $withBank)?->slug)->toBe('perbankan');
+    expect($calc->matchDomainCategory('qlola.bri.co.id', $withBank)?->slug)->toBe('perbankan');
+    expect($calc->matchDomainCategory('webcast22-normal-c-alisg.tiktokv.com', $withBank)?->slug)->toBe('lainnya');
 });
 
 it('detects online game ports while excluding WhatsApp/HTTPS ports and matches known service CIDRs', function () {
