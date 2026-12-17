@@ -116,10 +116,16 @@ class BandwidthCalculator
             return false;
         }
 
-        if (str_starts_with($pattern, '*.')) {
+        if (str_starts_with($pattern, '*.') && substr_count($pattern, '*') === 1) {
             $base = substr($pattern, 2);
 
             return $domain === $base || str_ends_with($domain, '.'.$base);
+        }
+
+        if (str_contains($pattern, '*')) {
+            $regex = '/^'.str_replace('\*', '.*', preg_quote($pattern, '/')).'$/i';
+
+            return preg_match($regex, $domain) === 1;
         }
 
         return $domain === $pattern;

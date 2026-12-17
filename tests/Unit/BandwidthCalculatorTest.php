@@ -35,6 +35,14 @@ it('matches wildcard domain patterns and flags CDN domains', function () {
 
     expect($calc->domainMatchesPattern('sub.tiktok.com', '*.tiktok.com'))->toBeTrue();
     expect($calc->domainMatchesPattern('nottiktok.com', '*.tiktok.com'))->toBeFalse();
+
+    // Substring glob wildcard (e.g. *trendmicro* including Akamai edgekey CNAMEs)
+    $antivirus = new ServiceCategory(['slug' => 'antivirus', 'name' => 'Antivirus', 'is_active' => true, 'domain_patterns' => ['*trendmicro*']]);
+    $withAv = $categories->concat([$antivirus]);
+    expect($calc->matchDomainCategory('dsmim.workload.sg-1.cloudone.trendmicro.com', $withAv)?->slug)->toBe('antivirus');
+    expect($calc->matchDomainCategory('wildcard-dsa2.gfrbridge.trendmicro.com.edgekey.net', $withAv)?->slug)->toBe('antivirus');
+    expect($calc->matchDomainCategory('trendmicro.com', $withAv)?->slug)->toBe('antivirus');
+    expect($calc->domainMatchesPattern('google.com', '*trendmicro*'))->toBeFalse();
 });
 
 it('detects online game ports while excluding WhatsApp/HTTPS ports and matches known service CIDRs', function () {

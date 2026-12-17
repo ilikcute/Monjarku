@@ -220,6 +220,16 @@ class DatabaseSeeder extends Seeder
                 'is_system' => true,
             ],
             [
+                'slug' => 'antivirus',
+                'name' => 'Antivirus',
+                'color' => '#0ea5e9',
+                'domain_patterns' => [
+                    '*trendmicro*',
+                ],
+                'firewall_rule_comment' => 'netwatch-cat-antivirus',
+                'is_system' => false,
+            ],
+            [
                 'slug' => 'lainnya',
                 'name' => 'Lainnya / Kerja',
                 'color' => '#10b981',
