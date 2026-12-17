@@ -58,8 +58,9 @@ class RouterOsScriptGenerator
 /ip firewall filter add chain=forward src-address-list=netwatch-blocked action=drop place-before=0 comment="netwatch-drop-blocked-devices"
 
 # 6. Deteksi Ringan Kategori HTTPS (TLS SNI) untuk Game, Streaming, & Sosmed (aman dengan PCC)
-# Hanya memeriksa 6KB pertama (handshake TLS) pada port 443 agar beban CPU/RAM router sangat rendah.
-/ip firewall mangle add chain=forward in-interface-list=LAN protocol=tcp dst-port=443 connection-bytes=0-6000 action=jump jump-target=nw-detect-tls comment="nw-detect-tls-gate"
+# Hanya memeriksa 6KB pertama (handshake TLS) pada port 443 dan melewati IP Pola B agar CPU router tetap rendah.
+/ip firewall connection tracking set tcp-established-timeout=1h tcp-unacked-timeout=30s tcp-max-retrans-timeout=30s
+/ip firewall mangle add chain=forward in-interface-list=LAN src-address-list=!netwatch-only-chat-google protocol=tcp dst-port=443 connection-bytes=0-6000 action=jump jump-target=nw-detect-tls comment="nw-detect-tls-gate"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*moonton* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-moonton"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*mobilelegends* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-mlbb"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*garena* action=add-dst-to-address-list address-list=nw-cat-game address-list-timeout=1h passthrough=no comment="nw-tls-game-garena"
