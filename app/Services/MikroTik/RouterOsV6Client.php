@@ -5,6 +5,8 @@ namespace App\Services\MikroTik;
 use App\Contracts\MikroTikClient;
 use App\Models\Device;
 use App\Models\Router;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Support\Facades\Config;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -358,9 +360,11 @@ class RouterOsV6Client implements MikroTikClient
     {
         $max = max(1, $limit);
         $defaultDoh = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112'];
-        $dohIps = app()->bound('config')
-            ? config('netwatch.doh_server_ips', $defaultDoh)
+        $config = Config::getFacadeRoot();
+        $configuredDoh = $config instanceof ConfigRepository
+            ? $config->get('netwatch.doh_server_ips', $defaultDoh)
             : $defaultDoh;
+        $dohIps = is_array($configuredDoh) ? $configuredDoh : $defaultDoh;
         $knownDohIps = array_fill_keys($dohIps, true);
 
         $dnsProbes = [];

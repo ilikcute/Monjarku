@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Models\ServiceCategory;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Config;
 
 class BandwidthCalculator
 {
@@ -68,8 +70,8 @@ class BandwidthCalculator
     public function isCdnDomain(string $domain): bool
     {
         $normalized = strtolower(trim($domain));
-        foreach (config('netwatch.cdn_domain_suffixes', []) as $suffix) {
-            $suffix = strtolower($suffix);
+        foreach ($this->configArray('netwatch.cdn_domain_suffixes', []) as $suffix) {
+            $suffix = strtolower((string) $suffix);
             if ($normalized === $suffix || str_ends_with($normalized, '.'.$suffix)) {
                 return true;
             }
@@ -211,9 +213,7 @@ class BandwidthCalculator
 
         $proto = strtolower(trim($protocol));
         $defaults = self::DEFAULT_REALTIME_APP_PORTS[$proto] ?? [];
-        $ranges = app()->bound('config')
-            ? config("netwatch.realtime_app_ports.{$proto}", $defaults)
-            : $defaults;
+        $ranges = $this->configArray("netwatch.realtime_app_ports.{$proto}", $defaults);
 
         foreach ($ranges as $range) {
             if (is_array($range) && count($range) >= 3 && $port >= (int) $range[0] && $port <= (int) $range[1]) {
@@ -235,9 +235,7 @@ class BandwidthCalculator
 
         $proto = strtolower(trim($protocol));
         $defaultRanges = self::DEFAULT_GAME_PORTS[$proto] ?? [];
-        $ranges = app()->bound('config')
-            ? config("netwatch.game_ports.{$proto}", $defaultRanges)
-            : $defaultRanges;
+        $ranges = $this->configArray("netwatch.game_ports.{$proto}", $defaultRanges);
 
         foreach ($ranges as $range) {
             if (is_array($range) && count($range) === 2 && $port >= (int) $range[0] && $port <= (int) $range[1]) {
@@ -253,9 +251,7 @@ class BandwidthCalculator
      */
     public function matchKnownServiceCidr(string $ip): ?string
     {
-        $cidrs = app()->bound('config')
-            ? config('netwatch.known_service_cidrs', self::DEFAULT_SERVICE_CIDRS)
-            : self::DEFAULT_SERVICE_CIDRS;
+        $cidrs = $this->configArray('netwatch.known_service_cidrs', self::DEFAULT_SERVICE_CIDRS);
 
         return $this->matchCidrMap($ip, $cidrs);
     }
@@ -265,11 +261,27 @@ class BandwidthCalculator
      */
     public function matchProviderFallbackCidr(string $ip): ?string
     {
-        $cidrs = app()->bound('config')
-            ? config('netwatch.known_fallback_cidrs', self::DEFAULT_FALLBACK_CIDRS)
-            : self::DEFAULT_FALLBACK_CIDRS;
+        $cidrs = $this->configArray('netwatch.known_fallback_cidrs', self::DEFAULT_FALLBACK_CIDRS);
 
         return $this->matchCidrMap($ip, $cidrs);
+    }
+
+    /**
+     * Read an array config key safely even in isolated unit tests without a booted Laravel app.
+     *
+     * @param  array<int|string, mixed>  $default
+     * @return array<int|string, mixed>
+     */
+    private function configArray(string $key, array $default): array
+    {
+        $config = Config::getFacadeRoot();
+        if (! $config instanceof ConfigRepository) {
+            return $default;
+        }
+
+        $value = $config->get($key, $default);
+
+        return is_array($value) ? $value : $default;
     }
 
     /**
