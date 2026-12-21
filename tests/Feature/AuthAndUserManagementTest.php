@@ -1,7 +1,12 @@
 <?php
 
+use App\Http\Middleware\PreventRequestForgery;
 use App\Models\User;
+use Illuminate\Contracts\Encryption\Encrypter;
+use Illuminate\Http\Request;
+use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Route;
 
 use function Pest\Laravel\actingAs;
 use function Pest\Laravel\assertAuthenticatedAs;
@@ -79,4 +84,47 @@ it('enforces admin-only user management and keeps at least 1 active admin', func
     ])->assertSessionHas('error');
 
     expect($admin->fresh()->role)->toBe(User::ROLE_ADMIN);
+});
+
+it('isolates session and XSRF cookies under Monjarku-specific names and validates encrypted X-XSRF-TOKEN', function () {
+    $response = get('/login');
+    $response->assertOk();
+
+    $cookies = collect($response->headers->getCookies())->keyBy(fn ($cookie) => $cookie->getName());
+
+    expect($cookies->has('monjarku-session'))->toBeTrue();
+    expect($cookies->has('MONJARKU-XSRF-TOKEN'))->toBeTrue();
+    expect($cookies->has('laravel-session'))->toBeFalse();
+    expect($cookies->has('XSRF-TOKEN'))->toBeFalse();
+
+    // Verify encrypted MONJARKU-XSRF-TOKEN value passes PreventRequestForgery::tokensMatch() when sent via X-XSRF-TOKEN header.
+    $encryptedXsrf = (string) $cookies->get('MONJARKU-XSRF-TOKEN')->getValue();
+    $session = app('session.store');
+    $request = Request::create('/login', 'POST');
+    $request->setLaravelSession($session);
+    $request->headers->set('X-XSRF-TOKEN', $encryptedXsrf);
+
+    $middleware = new class(app(), app(Encrypter::class)) extends PreventRequestForgery
+    {
+        public function checkTokens(Request $request): bool
+        {
+            return $this->tokensMatch($request);
+        }
+    };
+
+    expect($middleware->checkTokens($request))->toBeTrue();
+});
+
+it('recovers gracefully from 419 CSRF mismatch on Inertia requests with a 303 redirect and warning flash', function () {
+    Route::middleware('web')->post('/_test-csrf-419', function () {
+        throw new TokenMismatchException('CSRF token mismatch.');
+    });
+
+    $response = $this->from('/login')
+        ->withHeader('X-Inertia', 'true')
+        ->post('/_test-csrf-419');
+
+    $response->assertStatus(303)
+        ->assertRedirect('/login')
+        ->assertSessionHas('warning');
 });

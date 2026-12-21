@@ -24,6 +24,9 @@ window.addEventListener('vite:preloadError', () => {
 
 createInertiaApp({
     title: (title) => (title ? `${title} — NetWatch` : 'NetWatch — Monitoring Jaringan'),
+    http: {
+        xsrfCookieName: 'MONJARKU-XSRF-TOKEN',
+    },
     resolve: (name, page) => {
         const loader = pages[`./Pages/${name}.vue`];
         if (!loader) {

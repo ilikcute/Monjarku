@@ -1,11 +1,15 @@
 <script setup>
-import { Head, useForm } from '@inertiajs/vue3';
+import { computed } from 'vue';
+import { Head, useForm, usePage } from '@inertiajs/vue3';
 import { Lock, Shield, User } from 'lucide-vue-next';
+
+const page = usePage();
+const flashWarning = computed(() => page.props.flash?.warning);
 
 const form = useForm({
     login: '',
     password: '',
-    remember: false,
+    remember: true,
 });
 
 function submit() {
@@ -27,6 +31,13 @@ function submit() {
                 <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
                     Monitoring &amp; Kontrol Jaringan MikroTik Internal
                 </p>
+            </div>
+
+            <div
+                v-if="flashWarning"
+                class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+                {{ flashWarning }}
             </div>
 
             <div
