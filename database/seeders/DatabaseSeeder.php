@@ -274,6 +274,8 @@ class DatabaseSeeder extends Seeder
                     '*.whatsapp.net',
                     '*.whatsapp.com',
                     '*.telegram.org',
+                    '*.telegram.me',
+                    '*.telegram.dog',
                     '*.t.me',
                 ],
                 'firewall_rule_comment' => 'netwatch-cat-meeting',

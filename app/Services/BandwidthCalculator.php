@@ -98,8 +98,9 @@ class BandwidthCalculator
                 ?? $categories->firstWhere('slug', 'lainnya');
         }
 
+        // Evaluate specific categories before falling back to the generic "lainnya" catch-all, regardless of DB ID order.
         foreach ($categories as $category) {
-            if (! $category->is_active || empty($category->domain_patterns)) {
+            if (! $category->is_active || $category->slug === 'lainnya' || empty($category->domain_patterns)) {
                 continue;
             }
 

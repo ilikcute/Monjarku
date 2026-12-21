@@ -88,4 +88,16 @@ it('detects online game ports while excluding WhatsApp/HTTPS ports and matches k
     expect($calc->matchRealtimeAppPort('udp', 3478))->toBe('whatsapp.net');
     expect($calc->matchRealtimeAppPort('tcp', 5222))->toBe('whatsapp.net');
     expect($calc->matchRealtimeAppPort('tcp', 443))->toBeNull();
+
+    // Generic "lainnya" appearing earlier in DB order must never shadow specific categories like Meeting & Komunikasi.
+    $ordered = collect([
+        new ServiceCategory(['slug' => 'lainnya', 'name' => 'Lainnya', 'is_active' => true, 'domain_patterns' => ['*.google.com', '*.zoom.us', '*.telegram.org']]),
+        new ServiceCategory(['slug' => 'meeting-komunikasi', 'name' => 'Meeting & Komunikasi', 'is_active' => true, 'domain_patterns' => ['*.zoom.us', 'meet.google.com', '*.telegram.org', '*.telegram.me', '*.telegram.dog']]),
+    ]);
+    expect($calc->matchDomainCategory('zoom.us', $ordered)?->slug)->toBe('meeting-komunikasi');
+    expect($calc->matchDomainCategory('meet.google.com', $ordered)?->slug)->toBe('meeting-komunikasi');
+    expect($calc->matchDomainCategory('telegram.org', $ordered)?->slug)->toBe('meeting-komunikasi');
+    expect($calc->matchDomainCategory('telegram.me', $ordered)?->slug)->toBe('meeting-komunikasi');
+    expect($calc->matchDomainCategory('telegram.dog', $ordered)?->slug)->toBe('meeting-komunikasi');
+    expect($calc->matchDomainCategory('docs.google.com', $ordered)?->slug)->toBe('lainnya');
 });
