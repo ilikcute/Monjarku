@@ -22,6 +22,11 @@ class RouterOsV6Client implements MikroTikClient
 
     public const ALLOWED_INTERNET_LIST_NAME = 'ALLOWED-INTERNET';
 
+    public const ISP_PIN_LISTS = [
+        'FORCE-GMEDIA',
+        'FORCE-ASTINET',
+    ];
+
     public const PROFILE_LISTS = [
         Device::PROFILE_BLOCK_GAME_SOSMED => 'netwatch-block-game-sosmed',
         Device::PROFILE_ONLY_CHAT_GOOGLE => 'netwatch-only-chat-google',

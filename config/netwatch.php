@@ -26,6 +26,26 @@ return [
         explode(',', (string) env('NETWATCH_TRUSTED_DNS_SERVERS', ''))
     ))),
 
+    // Real-time conferencing & messaging media ports (Zoom, Google Meet, WhatsApp Chat/Call)
+    'realtime_app_ports' => [
+        'udp' => [
+            [8801, 8810, 'zoom.us'],
+            [19302, 19309, 'meet.google.com'],
+            [3478, 3478, 'whatsapp.net'],
+            [4244, 4244, 'whatsapp.net'],
+            [5222, 5222, 'whatsapp.net'],
+            [5242, 5242, 'whatsapp.net'],
+            [50318, 50318, 'whatsapp.net'],
+            [59234, 59234, 'whatsapp.net'],
+        ],
+        'tcp' => [
+            [8801, 8802, 'zoom.us'],
+            [4244, 4244, 'whatsapp.net'],
+            [5222, 5223, 'whatsapp.net'],
+            [5242, 5242, 'whatsapp.net'],
+        ],
+    ],
+
     // Online game server port ranges (excludes SIP 5060-5061, WhatsApp 5222-5223, Google FCM 5228-5230, Viber 5242)
     'game_ports' => [
         'udp' => [

@@ -80,6 +80,7 @@ class Device extends Model
         'bandwidth_limit_down',
         'queue_name',
         'simple_queue_group',
+        'isp_pin_list',
         'dns_bypass_suspected',
         'last_rx_bytes',
         'last_tx_bytes',
@@ -193,6 +194,9 @@ class Device extends Model
             $tags[] = 'Queue: '.$this->simple_queue_group;
         } elseif (filled($this->queue_name)) {
             $tags[] = 'Queue: '.$this->queue_name;
+        }
+        if (filled($this->isp_pin_list)) {
+            $tags[] = 'Pin: '.$this->isp_pin_list;
         }
 
         return $tags;

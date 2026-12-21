@@ -50,7 +50,7 @@ class PollingService
                 $dhcpLeases = $this->safeFetch($router, 'dhcp_leases', fn () => $this->client->fetchDhcpLeases($router));
                 $arpEntries = $this->safeFetch($router, 'arp_entries', fn () => $this->client->fetchArpEntries($router));
                 $queues = $this->safeFetchSimpleQueues($router);
-                $connections = $this->safeFetch($router, 'active_connections', fn () => $this->client->fetchActiveConnections($router, $router->connection_read_limit));
+                $connections = $this->safeFetchActiveConnections($router);
                 $dnsCache = $this->safeFetch($router, 'dns_cache', fn () => $this->client->fetchDnsCache($router));
                 $fwCounters = $this->safeFetch($router, 'firewall_counters', fn () => $this->client->fetchFirewallCounters($router));
                 $addressLists = $this->safeFetchAddressLists($router);
@@ -67,7 +67,7 @@ class PollingService
                 ]);
 
                 $this->recordInterfaceMetrics($router, $interfaces, $now);
-                $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues ?? [], $connections, $now);
+                $devicesByIp = $this->syncDevices($router, $dhcpLeases, $arpEntries, $queues ?? [], $connections ?? [], $now, markMissingOffline: $connections !== null);
                 if ($addressLists !== null) {
                     $this->syncAddressListStates($router, $addressLists, $devicesByIp);
                 }
@@ -78,20 +78,26 @@ class PollingService
                 if ($queueGroups !== null) {
                     $this->syncSimpleQueueGroups($router, $queueGroups, $devicesByIp);
                 }
-                $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues ?? [], $devicesByIp, $now);
+                if ($connections !== null) {
+                    $this->recordActiveConnectionBandwidthFallback($router, $connections, $queues ?? [], $devicesByIp, $now);
+                }
                 // Detect DNS bypass before domain mapping so unmonitored traffic is flagged in the same cycle.
                 $this->processFirewallCounters($router, $fwCounters, $devicesByIp, $now);
-                $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
+                if ($connections !== null) {
+                    $this->detectConnectionDnsBypass($router, $connections, $devicesByIp, $now);
+                }
                 if ($addressLists !== null) {
                     $this->syncAddressListDnsBypass($router, $addressLists, $devicesByIp, $now);
                 }
                 $this->clearStaleDnsBypassFlags($router, $addressLists, $devicesByIp, $now);
                 $mergedDnsCache = $this->mergeSharedDnsCache($dnsCache);
                 $categoryIpMap = $this->mergeSharedCategoryIps($addressLists);
-                $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
+                if ($connections !== null) {
+                    $this->syncDomainActivities($router, $connections, $mergedDnsCache, $categoryIpMap, $devicesByIp, $now);
+                }
                 $allowedComments = $this->client instanceof RouterOsV6Client ? ($this->client->lastAllowedComments($router) ?? []) : [];
                 $neighbors = $this->safeFetchNeighbors($router);
-                $this->syncDeviceIdentitiesAndTypes($router, $neighbors, $allowedComments, $connections, $devicesByIp, $now);
+                $this->syncDeviceIdentitiesAndTypes($router, $neighbors, $allowedComments, $connections ?? [], $devicesByIp, $now);
                 $this->pollIspTargets($router, $now);
 
                 $this->alerts->evaluate($router->fresh());
@@ -177,6 +183,7 @@ class PollingService
         array $queues,
         array $connections,
         Carbon $now,
+        bool $markMissingOffline = true,
     ): array {
         $merged = [];
 
@@ -259,15 +266,17 @@ class PollingService
         }
 
         // Mark previously online devices that disappeared from DHCP/ARP/Queues/Connections as offline.
-        Device::query()
-            ->where('router_id', $router->id)
-            ->where('is_online', true)
-            ->when($onlineIps !== [], fn ($q) => $q->whereNotIn('ip_address', $onlineIps))
-            ->update([
-                'is_online' => false,
-                'current_rx_bps' => 0,
-                'current_tx_bps' => 0,
-            ]);
+        if ($markMissingOffline) {
+            Device::query()
+                ->where('router_id', $router->id)
+                ->where('is_online', true)
+                ->when($onlineIps !== [], fn ($q) => $q->whereNotIn('ip_address', $onlineIps))
+                ->update([
+                    'is_online' => false,
+                    'current_rx_bps' => 0,
+                    'current_tx_bps' => 0,
+                ]);
+        }
 
         return $devicesByIp;
     }
@@ -622,6 +631,13 @@ class PollingService
                     'sosmed' => '(sosmed-https)',
                     default => '(layanan-https)',
                 };
+            }
+
+            if ($domain === null && $isPublicDst && $connTotalBytes >= 10 * 1024) {
+                $realtimeDomain = $this->calculator->matchRealtimeAppPort($proto, $dstPort);
+                if ($realtimeDomain !== null) {
+                    $domain = $realtimeDomain;
+                }
             }
 
             if ($domain === null && $isPublicDst && $connTotalBytes >= 100 * 1024 && $this->calculator->isGamePort($proto, $dstPort)) {
@@ -1110,6 +1126,32 @@ class PollingService
     }
 
     /**
+     * Retry once on transient RouterOS v6 conntrack race ("no such item (4)") and return null on failure
+     * so devices are never falsely marked offline during a partial collector glitch.
+     *
+     * @return array<int, array{src_ip: string, dst_ip: string, dst_port: int, reply_src_ip?: ?string, protocol: string, rx_bytes: int, tx_bytes: int, tls_host?: ?string}>|null
+     */
+    private function safeFetchActiveConnections(Router $router): ?array
+    {
+        $limit = max(1, (int) ($router->connection_read_limit ?: config('netwatch.default_connection_read_limit', 4000)));
+
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                return $this->client->fetchActiveConnections($router, $limit);
+            } catch (Throwable $e) {
+                if ($attempt === 0 && str_contains(strtolower($e->getMessage()), 'no such item')) {
+                    continue;
+                }
+                Log::warning("NetWatch polling sub-collector [active_connections] gagal untuk router {$router->name}: {$e->getMessage()}");
+
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Returns null on error so two-way sync never clears DB queue limits when RouterOS read fails.
      *
      * @return array<int, array{name: string, target_ip: string, rx_bytes: int, tx_bytes: int, max_limit_up: ?string, max_limit_down: ?string}>|null
@@ -1140,6 +1182,7 @@ class PollingService
             ],
             array_values(RouterOsV6Client::PROFILE_LISTS),
             array_values(RouterOsV6Client::CATEGORY_LISTS),
+            RouterOsV6Client::ISP_PIN_LISTS,
         );
 
         try {
@@ -1163,11 +1206,17 @@ class PollingService
         $allowedSet = array_fill_keys($addressLists[RouterOsV6Client::ALLOWED_INTERNET_LIST_NAME] ?? [], true);
         $polaASet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_BLOCK_GAME_SOSMED]] ?? [], true);
         $polaBSet = array_fill_keys($addressLists[RouterOsV6Client::PROFILE_LISTS[Device::PROFILE_ONLY_CHAT_GOOGLE]] ?? [], true);
+        $ispPinByIp = [];
+        foreach (RouterOsV6Client::ISP_PIN_LISTS as $pinList) {
+            foreach ($addressLists[$pinList] ?? [] as $pinnedIp) {
+                $ispPinByIp[$pinnedIp] ??= $pinList;
+            }
+        }
 
         $devices = Device::query()->where('router_id', $router->id)->get()->keyBy('ip_address');
 
-        // Also register offline IPs that exist in router whitelist/profile/block lists so cross-router duplicates are never missed.
-        $configuredIps = array_keys($allowedSet + $blockedSet + $polaASet + $polaBSet);
+        // Also register offline IPs that exist in router whitelist/profile/block/pin lists so cross-router duplicates are never missed.
+        $configuredIps = array_keys($allowedSet + $blockedSet + $polaASet + $polaBSet + $ispPinByIp);
         foreach ($configuredIps as $ip) {
             if (! $devices->has($ip) && $this->isPrivateLanIp($ip)) {
                 $created = Device::create([
@@ -1187,6 +1236,11 @@ class PollingService
             $liveAllowed = isset($allowedSet[$ip]);
             if ($liveAllowed !== (bool) $device->is_internet_allowed) {
                 $updates['is_internet_allowed'] = $liveAllowed;
+            }
+
+            $livePinList = $ispPinByIp[$ip] ?? null;
+            if ($livePinList !== $device->isp_pin_list) {
+                $updates['isp_pin_list'] = $livePinList;
             }
 
             $liveBlocked = isset($blockedSet[$ip]);

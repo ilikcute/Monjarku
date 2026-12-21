@@ -187,6 +187,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <option value="offline">Offline</option>
                     <option value="limited">Dilimit</option>
                     <option value="queued_group">Terdaftar di Simple Queue (VIP / Prioritas)</option>
+                    <option value="isp_pinned">Pin Jalur ISP Khusus (FORCE-GMEDIA / ASTINET)</option>
                     <option value="duplicate_router">Duplikat Lintas Router ({{ duplicateIpCount }})</option>
                     <option value="restricted">Profil Akses Dibatasi (Pola A/B)</option>
                     <option value="block_game_sosmed">Pola A: Blokir Game &amp; Sosmed</option>
@@ -267,6 +268,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                             :title="`Terdaftar di Simple Queue MikroTik: ${d.simple_queue_group}`"
                                         >
                                             <Layers class="h-3 w-3 shrink-0" /> {{ d.simple_queue_group }}
+                                        </span>
+                                        <span
+                                            v-if="d.isp_pin_list"
+                                            class="inline-flex items-center gap-1 rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 dark:border-teal-800/80 dark:bg-teal-950/60 dark:text-teal-200"
+                                            :title="`Jalur internet di-pin khusus lewat address-list MikroTik: ${d.isp_pin_list}`"
+                                        >
+                                            <RouterIcon class="h-3 w-3 shrink-0" /> {{ d.isp_pin_list }}
                                         </span>
                                     </div>
                                 </td>
@@ -359,8 +367,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                                             </button>
                                         </div>
 
+                                        <div v-if="d.isp_pin_list" class="flex items-center gap-1">
+                                            <span
+                                                class="inline-flex items-center gap-1 rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[11px] font-semibold text-teal-800 dark:border-teal-800/80 dark:bg-teal-950/60 dark:text-teal-200"
+                                                :title="`Trafik keluar dikunci ke ISP khusus (${d.isp_pin_list}) dengan failover otomatis`"
+                                            >
+                                                <RouterIcon class="h-3 w-3 shrink-0" /> Pin: {{ d.isp_pin_list }}
+                                            </span>
+                                        </div>
+
                                         <span
-                                            v-if="!d.is_blocked && (!d.access_profile || d.access_profile === 'normal') && !d.bandwidth_limit_down && !d.simple_queue_group"
+                                            v-if="!d.is_blocked && (!d.access_profile || d.access_profile === 'normal') && !d.bandwidth_limit_down && !d.simple_queue_group && !d.isp_pin_list"
                                             class="text-slate-400"
                                         >
                                             Tanpa batas

@@ -90,9 +90,10 @@ class BandwidthCalculator
             return null;
         }
 
-        // WhatsApp media CDN runs on *.fbcdn.net; keep WhatsApp under Lainnya / Kerja instead of Media Sosial.
+        // WhatsApp media CDN runs on *.fbcdn.net; keep WhatsApp under Meeting & Komunikasi (or Lainnya fallback) instead of Media Sosial.
         if (str_starts_with($normalized, 'whatsapp')) {
-            return $categories->firstWhere('slug', 'lainnya');
+            return $categories->firstWhere('slug', 'meeting-komunikasi')
+                ?? $categories->firstWhere('slug', 'lainnya');
         }
 
         foreach ($categories as $category) {
@@ -178,6 +179,50 @@ class BandwidthCalculator
         '104.16.0.0/12' => 'cloudflare.net',
         '172.64.0.0/13' => 'cloudflare.net',
     ];
+
+    /** @var array<string, array<int, array{0: int, 1: int, 2: string}>> */
+    public const DEFAULT_REALTIME_APP_PORTS = [
+        'udp' => [
+            [8801, 8810, 'zoom.us'],
+            [19302, 19309, 'meet.google.com'],
+            [3478, 3478, 'whatsapp.net'],
+            [4244, 4244, 'whatsapp.net'],
+            [5222, 5222, 'whatsapp.net'],
+            [5242, 5242, 'whatsapp.net'],
+            [50318, 50318, 'whatsapp.net'],
+            [59234, 59234, 'whatsapp.net'],
+        ],
+        'tcp' => [
+            [8801, 8802, 'zoom.us'],
+            [4244, 4244, 'whatsapp.net'],
+            [5222, 5223, 'whatsapp.net'],
+            [5242, 5242, 'whatsapp.net'],
+        ],
+    ];
+
+    /**
+     * Identify real-time meeting/messaging media connections (Zoom, Google Meet, WhatsApp Call/Chat) by port.
+     */
+    public function matchRealtimeAppPort(string $protocol, int $port): ?string
+    {
+        if ($port <= 0) {
+            return null;
+        }
+
+        $proto = strtolower(trim($protocol));
+        $defaults = self::DEFAULT_REALTIME_APP_PORTS[$proto] ?? [];
+        $ranges = app()->bound('config')
+            ? config("netwatch.realtime_app_ports.{$proto}", $defaults)
+            : $defaults;
+
+        foreach ($ranges as $range) {
+            if (is_array($range) && count($range) >= 3 && $port >= (int) $range[0] && $port <= (int) $range[1]) {
+                return (string) $range[2];
+            }
+        }
+
+        return null;
+    }
 
     /**
      * Check whether a connection protocol + destination port belongs to known online game server port ranges.

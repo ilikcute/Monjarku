@@ -50,7 +50,8 @@ class DeviceController extends Controller
                     ->orWhere('hostname', 'like', "%{$search}%")
                     ->orWhere('custom_label', 'like', "%{$search}%")
                     ->orWhere('device_model', 'like', "%{$search}%")
-                    ->orWhere('simple_queue_group', 'like', "%{$search}%");
+                    ->orWhere('simple_queue_group', 'like', "%{$search}%")
+                    ->orWhere('isp_pin_list', 'like', "%{$search}%");
             });
         }
 
@@ -66,6 +67,7 @@ class DeviceController extends Controller
             'blocked' => $query->where('is_blocked', true),
             'limited' => $query->whereNotNull('bandwidth_limit_down'),
             'queued_group' => $query->whereNotNull('simple_queue_group'),
+            'isp_pinned' => $query->whereNotNull('isp_pin_list'),
             'protected' => $query->where('is_protected', true),
             'duplicate_router' => $query
                 ->whereIn('ip_address', $duplicateIps ?: ['__none__'])
@@ -74,6 +76,7 @@ class DeviceController extends Controller
                         ->orWhere('is_blocked', true)
                         ->orWhere('access_profile', '!=', Device::PROFILE_NORMAL)
                         ->orWhereNotNull('simple_queue_group')
+                        ->orWhereNotNull('isp_pin_list')
                         ->orWhereNotNull('queue_name');
                 }),
             'block_game_sosmed' => $query->where('access_profile', Device::PROFILE_BLOCK_GAME_SOSMED),
@@ -131,6 +134,7 @@ class DeviceController extends Controller
                     'bandwidth_limit_down' => $d->bandwidth_limit_down,
                     'queue_name' => $d->queue_name,
                     'simple_queue_group' => $d->simple_queue_group,
+                    'isp_pin_list' => $d->isp_pin_list,
                     'duplicate_routers' => $otherRouters,
                     'dns_bypass_suspected' => $d->dns_bypass_suspected,
                     'download_formatted' => $this->calculator->formatRate($d->current_rx_bps),

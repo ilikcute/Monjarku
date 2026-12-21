@@ -321,6 +321,39 @@ it('filters audit logs by WIB timezone boundaries, prunes old bypass/alert recor
     $targetsByIp = collect($ispProps['targets'])->keyBy('target');
     expect($targetsByIp->get('8.8.8.8')['uptime_24h_percent'])->toBeNull();
     expect($targetsByIp->get('1.1.1.1')['uptime_24h_percent'])->toBe(100);
+    expect($targetsByIp->get('1.1.1.1')['health'])->toBe('up');
+
+    // Partial packet loss (flapping) surfaces as 'unstable' on /isp, 'degraded' on Dashboard, and appears in outages history.
+    IspLinkCheck::create([
+        'router_id' => $r1->id,
+        'target' => '8.8.8.8',
+        'status' => 'up',
+        'latency_ms' => 24.0,
+        'packet_loss_percent' => 25,
+        'consecutive_failures' => 0,
+        'checked_at' => now(),
+    ]);
+    Device::create([
+        'router_id' => $r1->id,
+        'ip_address' => '192.168.25.92',
+        'hostname' => 'Ruang Metting Serbaguna',
+        'isp_pin_list' => 'FORCE-GMEDIA',
+        'is_online' => true,
+    ]);
+
+    $ispFlap = actingAs($admin)->get('/isp')->assertOk()->inertiaProps();
+    $flapTarget = collect($ispFlap['targets'])->firstWhere('target', '8.8.8.8');
+    expect($flapTarget['health'])->toBe('unstable');
+    expect($flapTarget['loss_events_24h'])->toBe(1);
+    expect($ispFlap['outages'])->toHaveCount(1);
+    expect($ispFlap['outages'][0]['severity_label'])->toBe('Tidak Stabil / Loss');
+    expect($ispFlap['pinnedDevices'])->toHaveCount(1);
+    expect($ispFlap['pinnedDevices'][0]['isp_pin_list'])->toBe('FORCE-GMEDIA');
+
+    $dashRes = actingAs($admin)->getJson('/api/dashboard/metrics')->assertOk()->json('data');
+    expect($dashRes['isp']['status'])->toBe('degraded');
+    expect($dashRes['isp']['max_loss_percent'])->toBe(25);
+    expect($dashRes['health']['status'])->toBe('waspada');
 });
 
 it('handles malformed filter dates safely, respects router work-hours schedule, and sends deduplicated scheduled Telegram reports', function () {

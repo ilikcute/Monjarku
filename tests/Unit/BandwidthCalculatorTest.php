@@ -80,4 +80,12 @@ it('detects online game ports while excluding WhatsApp/HTTPS ports and matches k
 
     expect($calc->matchKnownServiceCidr('149.154.170.180'))->toBe('telegram.org');
     expect($calc->matchKnownServiceCidr('203.0.113.10'))->toBeNull();
+
+    // Real-time conferencing & messaging ports (Zoom, Google Meet, WhatsApp Call/Chat)
+    expect($calc->matchRealtimeAppPort('udp', 8801))->toBe('zoom.us');
+    expect($calc->matchRealtimeAppPort('tcp', 8802))->toBe('zoom.us');
+    expect($calc->matchRealtimeAppPort('udp', 19305))->toBe('meet.google.com');
+    expect($calc->matchRealtimeAppPort('udp', 3478))->toBe('whatsapp.net');
+    expect($calc->matchRealtimeAppPort('tcp', 5222))->toBe('whatsapp.net');
+    expect($calc->matchRealtimeAppPort('tcp', 443))->toBeNull();
 });

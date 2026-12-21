@@ -108,6 +108,7 @@ const kpiSections = computed(() => {
         memoryTotalMb: d.router.memory_total_mb,
         version: d.router.routeros_version,
         ispStatus: d.isp.status,
+        ispMaxLoss: d.isp.max_loss_percent ?? 0,
         ispLatency: d.isp.latency_ms,
         ispTargetsCount: d.isp.targets.length,
         devicesOnline: d.devices.online,
@@ -138,6 +139,7 @@ const kpiSections = computed(() => {
         memoryTotalMb: r.memory_total_mb,
         version: r.routeros_version,
         ispStatus: r.isp_status,
+        ispMaxLoss: r.isp_max_loss_percent ?? 0,
         ispLatency: r.isp_latency_ms,
         ispTargetsCount: r.isp_targets_count ?? 0,
         devicesOnline: r.devices_online,
@@ -513,10 +515,21 @@ const statusClasses = computed(() => {
                                     <div class="mt-0.5 font-semibold">CPU {{ r.cpu_load }}% • RAM {{ r.memory_percent }}%</div>
                                     <div class="text-[11px]">
                                         ISP:
-                                        <span :class="r.isp_status === 'up' ? 'font-semibold text-emerald-600 dark:text-emerald-400' : 'font-semibold text-rose-600'">
-                                            {{ r.isp_status.toUpperCase() }}
+                                        <span
+                                            :class="
+                                                r.isp_status === 'up'
+                                                    ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                                                    : r.isp_status === 'degraded'
+                                                      ? 'font-semibold text-amber-600 dark:text-amber-400'
+                                                      : 'font-semibold text-rose-600'
+                                            "
+                                        >
+                                            {{ r.isp_status === 'degraded' ? 'FLAPPING' : r.isp_status.toUpperCase() }}
                                         </span>
-                                        <span v-if="r.isp_latency_ms !== null" class="text-slate-500"> ({{ r.isp_latency_ms }} ms)</span>
+                                        <span v-if="r.isp_max_loss_percent > 0" class="text-amber-600 dark:text-amber-400">
+                                            ({{ r.isp_max_loss_percent }}% loss)
+                                        </span>
+                                        <span v-else-if="r.isp_latency_ms !== null" class="text-slate-500"> ({{ r.isp_latency_ms }} ms)</span>
                                     </div>
                                 </div>
                             </div>
@@ -773,17 +786,30 @@ const statusClasses = computed(() => {
                                     </span>
                                     <Activity class="h-4 w-4 text-slate-400" />
                                 </div>
-                                <div class="mt-3 flex items-center gap-2.5">
+                                <div class="mt-3 flex flex-wrap items-center gap-2.5">
                                     <span
                                         :class="[
                                             'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold uppercase',
                                             sec.ispStatus === 'up'
                                                 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300'
-                                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
+                                                : sec.ispStatus === 'degraded'
+                                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                                                  : 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300',
                                         ]"
                                     >
-                                        <span :class="['h-2 w-2 rounded-full', sec.ispStatus === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
-                                        {{ sec.ispStatus === 'up' ? 'Terhubung (UP)' : 'Putus (DOWN)' }}
+                                        <span
+                                            :class="[
+                                                'h-2 w-2 rounded-full',
+                                                sec.ispStatus === 'up' ? 'bg-emerald-500' : sec.ispStatus === 'degraded' ? 'bg-amber-500' : 'bg-rose-500',
+                                            ]"
+                                        />
+                                        {{
+                                            sec.ispStatus === 'up'
+                                                ? 'Terhubung (UP)'
+                                                : sec.ispStatus === 'degraded'
+                                                  ? `Tidak Stabil${sec.ispMaxLoss > 0 ? ` (${sec.ispMaxLoss}% Loss)` : ''}`
+                                                  : 'Putus (DOWN)'
+                                        }}
                                     </span>
                                     <span v-if="sec.ispLatency !== null" class="text-sm font-semibold">
                                         {{ sec.ispLatency }} ms
@@ -808,9 +834,22 @@ const statusClasses = computed(() => {
                                 >
                                     <span class="truncate font-medium text-slate-600 dark:text-slate-300">{{ r.name }}</span>
                                     <span class="inline-flex shrink-0 items-center gap-1.5 font-mono">
-                                        <span :class="['h-1.5 w-1.5 rounded-full', r.isp_status === 'up' ? 'bg-emerald-500' : 'bg-rose-500']" />
-                                        <span :class="r.isp_status === 'up' ? 'font-semibold text-emerald-600 dark:text-emerald-400' : 'font-semibold text-rose-600'">
-                                            {{ r.isp_status.toUpperCase() }}
+                                        <span
+                                            :class="[
+                                                'h-1.5 w-1.5 rounded-full',
+                                                r.isp_status === 'up' ? 'bg-emerald-500' : r.isp_status === 'degraded' ? 'bg-amber-500' : 'bg-rose-500',
+                                            ]"
+                                        />
+                                        <span
+                                            :class="
+                                                r.isp_status === 'up'
+                                                    ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                                                    : r.isp_status === 'degraded'
+                                                      ? 'font-semibold text-amber-600 dark:text-amber-400'
+                                                      : 'font-semibold text-rose-600'
+                                            "
+                                        >
+                                            {{ r.isp_status === 'degraded' ? 'FLAPPING' : r.isp_status.toUpperCase() }}
                                         </span>
                                         <span class="text-slate-400">{{ r.isp_latency_ms !== null ? `${r.isp_latency_ms} ms` : '-' }}</span>
                                     </span>

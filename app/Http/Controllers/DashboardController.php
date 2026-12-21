@@ -126,6 +126,7 @@ class DashboardController extends Controller
         $allIspTargets = [];
         $anyRouterOffline = false;
         $anyIspDown = false;
+        $anyIspDegraded = false;
         $interfaceOptions = [];
 
         foreach ($routers as $router) {
@@ -136,6 +137,7 @@ class DashboardController extends Controller
             $totalWanCapacityMbps += (int) $card['wan_capacity_mbps'];
             $anyRouterOffline = $anyRouterOffline || (bool) $card['is_offline'];
             $anyIspDown = $anyIspDown || (bool) $card['is_isp_down'];
+            $anyIspDegraded = $anyIspDegraded || (bool) $card['is_isp_degraded'];
             array_push($allIspTargets, ...$card['isp_targets']);
         }
 
@@ -143,11 +145,13 @@ class DashboardController extends Controller
         $primaryRouter = $routers->first();
         $wanUtilPercent = round((max($totalWanRxBps, $totalWanTxBps) / (max(1, $totalWanCapacityMbps) * 1_000_000)) * 100, 1);
         $avgLatency = collect($allIspTargets)->whereNotNull('latency_ms')->avg('latency_ms');
+        $maxIspLoss = (int) (collect($allIspTargets)->max('packet_loss_percent') ?? 0);
         [$healthStatus, $healthHeadline] = $this->resolveHealthBanner(
             $routers,
             $isMulti,
             $anyRouterOffline,
             $anyIspDown,
+            $anyIspDegraded,
             $wanUtilPercent,
             (int) $routers->max('cpu_load'),
         );
@@ -170,7 +174,8 @@ class DashboardController extends Controller
                 'utilization_percent' => $wanUtilPercent,
             ],
             'isp' => [
-                'status' => $anyIspDown ? 'down' : 'up',
+                'status' => $anyIspDown ? 'down' : ($anyIspDegraded ? 'degraded' : 'up'),
+                'max_loss_percent' => $maxIspLoss,
                 'latency_ms' => $avgLatency !== null ? round((float) $avgLatency, 1) : null,
                 'targets' => $allIspTargets,
             ],
@@ -407,6 +412,11 @@ class DashboardController extends Controller
             ->values();
 
         $rIspUp = $ispChecks->isEmpty() || $ispChecks->contains(fn (IspLinkCheck $c) => $c->status === 'up');
+        $rIspMaxLoss = (int) ($ispChecks->max('packet_loss_percent') ?? 0);
+        $rIspDegraded = $rIspUp && $ispChecks->contains(
+            fn (IspLinkCheck $c) => $c->status === 'down' || $c->packet_loss_percent > 0 || $c->consecutive_failures > 0
+        );
+        $rIspStatus = ! $rIspUp ? 'down' : ($rIspDegraded ? 'degraded' : 'up');
         $rLatency = $ispChecks->whereNotNull('latency_ms')->avg('latency_ms');
 
         $routerIspTargets = [];
@@ -423,7 +433,7 @@ class DashboardController extends Controller
         $rHealth = 'normal';
         if ($router->status === 'offline' || ! $rIspUp || $rUtil >= 85 || $router->cpu_load >= 85) {
             $rHealth = 'kritis';
-        } elseif ($rUtil >= 65 || $router->cpu_load >= 65) {
+        } elseif ($rIspDegraded || $rUtil >= 65 || $router->cpu_load >= 65) {
             $rHealth = 'waspada';
         }
 
@@ -450,7 +460,8 @@ class DashboardController extends Controller
                 'wan_rx_formatted' => $this->calculator->formatRate($rWanRx),
                 'wan_tx_formatted' => $this->calculator->formatRate($rWanTx),
                 'wan_utilization_percent' => $rUtil,
-                'isp_status' => $rIspUp ? 'up' : 'down',
+                'isp_status' => $rIspStatus,
+                'isp_max_loss_percent' => $rIspMaxLoss,
                 'isp_latency_ms' => $rLatency !== null ? round((float) $rLatency, 1) : null,
                 'isp_targets_count' => count($ispTargets),
                 'devices_online' => (int) ($counts->online ?? 0),
@@ -468,6 +479,7 @@ class DashboardController extends Controller
             'wan_capacity_mbps' => $capMbps,
             'is_offline' => $router->status === 'offline',
             'is_isp_down' => ! $rIspUp,
+            'is_isp_degraded' => $rIspDegraded,
             'isp_targets' => $routerIspTargets,
         ];
     }
@@ -483,6 +495,7 @@ class DashboardController extends Controller
         bool $isMulti,
         bool $anyRouterOffline,
         bool $anyIspDown,
+        bool $anyIspDegraded,
         float $wanUtilPercent,
         int $maxCpu,
     ): array {
@@ -498,6 +511,10 @@ class DashboardController extends Controller
 
         if ($wanUtilPercent >= 85 || $maxCpu >= 85) {
             return ['kritis', "Bandwidth WAN jenuh ({$wanUtilPercent}%) atau CPU router tinggi ({$maxCpu}%). Periksa Top User di bawah."];
+        }
+
+        if ($anyIspDegraded) {
+            return ['waspada', 'Sebagian jalur ISP mengalami packet loss / failover (tidak stabil untuk Zoom/Meet). Cek halaman Pemantauan ISP.'];
         }
 
         if ($wanUtilPercent >= 65 || $maxCpu >= 65) {

@@ -1087,3 +1087,78 @@ it('classifies devices by priority (manual > neighbor > ALLOWED-INTERNET comment
     expect($phoneDev->fresh()->device_type)->toBe(Device::TYPE_PHONE);
     expect($phoneDev->fresh()->device_type_source)->toBe(Device::TYPE_SOURCE_MANUAL);
 });
+
+it('syncs FORCE-GMEDIA ISP pin list two-way and classifies Zoom/Meet/WhatsApp media ports into Meeting & Komunikasi', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 236', 'host' => '172.31.253.236']);
+    $meetingCat = ServiceCategory::updateOrCreate(
+        ['slug' => 'meeting-komunikasi'],
+        [
+            'name' => 'Meeting & Komunikasi',
+            'color' => '#3b82f6',
+            'domain_patterns' => ['*.zoom.us', 'meet.google.com', '*.whatsapp.net', '*.telegram.org'],
+            'is_active' => true,
+        ]
+    );
+    ServiceCategory::updateOrCreate(
+        ['slug' => 'lainnya'],
+        [
+            'name' => 'Lainnya / Kerja',
+            'color' => '#10b981',
+            'domain_patterns' => [],
+            'is_active' => true,
+        ]
+    );
+
+    $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 5, 'memory_used_mb' => 80, 'memory_total_mb' => 1024, 'uptime' => '3d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('lastQueueGroups')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        // Zoom UDP 8801 & Google Meet UDP 19305 with empty DNS cache must still resolve cleanly
+        ['src_ip' => '192.168.25.92', 'dst_ip' => '170.114.168.47', 'dst_port' => 8801, 'protocol' => 'udp', 'rx_bytes' => 2_500_000, 'tx_bytes' => 1_200_000],
+        ['src_ip' => '192.168.25.92', 'dst_ip' => '74.125.250.10', 'dst_port' => 19305, 'protocol' => 'udp', 'rx_bytes' => 900_000, 'tx_bytes' => 400_000],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'ALLOWED-INTERNET' => ['192.168.25.92', '192.168.25.17'],
+        'FORCE-GMEDIA' => ['192.168.25.92', '192.168.25.17'],
+        'FORCE-ASTINET' => [],
+    ]);
+    $mock->shouldReceive('lastAllowedComments')->andReturn([
+        '192.168.25.92' => 'Ruang Metting Serbaguna',
+        '192.168.25.17' => 'Ruang Metting MERAPI NEW',
+    ]);
+    $mock->shouldReceive('fetchNeighbors')->andReturn([]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 10.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    $room = Device::where('ip_address', '192.168.25.92')->firstOrFail();
+    expect($room->isp_pin_list)->toBe('FORCE-GMEDIA');
+    expect($room->routerRegistrationTags())->toContain('Pin: FORCE-GMEDIA');
+
+    $zoomAct = DomainActivity::where('device_id', $room->id)->where('domain', 'zoom.us')->first();
+    expect($zoomAct)->not->toBeNull();
+    expect($zoomAct->service_category_id)->toBe($meetingCat->id);
+
+    $meetAct = DomainActivity::where('device_id', $room->id)->where('domain', 'meet.google.com')->first();
+    expect($meetAct)->not->toBeNull();
+    expect($meetAct->service_category_id)->toBe($meetingCat->id);
+
+    $admin = User::factory()->create(['role' => User::ROLE_ADMIN]);
+    actingAs($admin)
+        ->get('/devices?status=isp_pinned')
+        ->assertOk()
+        ->assertInertia(fn ($page) => $page
+            ->has('devices.data', 2)
+            ->where('devices.data.0.isp_pin_list', 'FORCE-GMEDIA')
+        );
+});
