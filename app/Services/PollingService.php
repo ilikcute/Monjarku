@@ -618,25 +618,43 @@ class PollingService
             $isPublicDst = $this->isPublicIpv4($dstIp);
             $connTotalBytes = $conn['rx_bytes'] + $conn['tx_bytes'];
 
-            $domain = ($conn['tls_host'] ?? null) ?: ($dnsCache[$dstIp] ?? null);
+            // Skip dropped/blocked WAN attempts (0 reply bytes, or short TCP 443 handshake+ClientHello rejected by Pola A/B).
+            if ($isPublicDst && ($conn['rx_bytes'] <= 0 || ($proto === 'tcp' && $dstPort === 443 && $conn['rx_bytes'] < 2048))) {
+                continue;
+            }
+
+            $isPolaB = $device->access_profile === Device::PROFILE_ONLY_CHAT_GOOGLE && (bool) $device->access_profile_enforced;
+            $providerFallback = $isPublicDst ? $this->calculator->matchProviderFallbackCidr($dstIp) : null;
+            $isMetaSharedIp = $providerFallback === 'meta-cdn.fbcdn.net';
+
+            $domain = null;
             $forcedSlug = null;
             $unmonitored = false;
             $recordTargetSample = false;
 
-            if ($domain === null && isset($categoryIpMap[$dstIp])) {
-                $forcedSlug = $categoryIpMap[$dstIp];
-                $domain = match ($forcedSlug) {
-                    'game-online' => '(game-https)',
-                    'streaming' => '(streaming-https)',
-                    'sosmed' => '(sosmed-https)',
-                    default => '(layanan-https)',
-                };
+            // Dedicated real-time meeting/messaging ports (WhatsApp 5222/3478, Zoom 8801, Meet 19302) beat shared CDN DNS/category caches.
+            if ($isPublicDst && $dstPort !== 443) {
+                $domain = $this->calculator->matchRealtimeAppPort($proto, $dstPort);
             }
 
-            if ($domain === null && $isPublicDst && $connTotalBytes >= 10 * 1024) {
-                $realtimeDomain = $this->calculator->matchRealtimeAppPort($proto, $dstPort);
-                if ($realtimeDomain !== null) {
-                    $domain = $realtimeDomain;
+            if ($domain === null) {
+                $domain = ($conn['tls_host'] ?? null) ?: ($dnsCache[$dstIp] ?? null);
+            }
+
+            // On enforced Pola B devices (which block FB/IG and allow WhatsApp), shared Meta IPs cached from other users' FB/IG belong to WhatsApp.
+            if ($domain === null && isset($categoryIpMap[$dstIp])) {
+                if ($isPolaB && $isMetaSharedIp && $categoryIpMap[$dstIp] === 'sosmed') {
+                    $domain = 'whatsapp-media.meta';
+                    $recordTargetSample = true;
+                } else {
+                    $forcedSlug = $categoryIpMap[$dstIp];
+                    $domain = match ($forcedSlug) {
+                        'game-online' => '(game-https)',
+                        'streaming' => '(streaming-https)',
+                        'sosmed' => '(sosmed-https)',
+                        default => '(layanan-https)',
+                    };
+                    $recordTargetSample = true;
                 }
             }
 
@@ -664,8 +682,9 @@ class PollingService
                 }
             }
 
-            if ($domain === null && $isPublicDst) {
-                $domain = $this->calculator->matchProviderFallbackCidr($dstIp);
+            if ($domain === null && $providerFallback !== null) {
+                $domain = ($isPolaB && $isMetaSharedIp) ? 'whatsapp-media.meta' : $providerFallback;
+                $recordTargetSample = true;
             }
 
             if ($domain === null) {

@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\Device;
 use App\Models\Router;
 use App\Services\MikroTik\RouterOsV6Client;
 
@@ -226,4 +227,47 @@ it('captures ALLOWED-INTERNET comments alongside IPs and parses L2 neighbors cle
     expect($neighbors[0]['mac'])->toBe('80:30:E0:62:1D:79');
     expect($neighbors[0]['identity'])->toBe('YOG-IDM-A01-DISTI-03');
     expect($neighbors[1]['board'])->toBe('RB951Ui-2HnD');
+});
+
+it('flushes active public WAN connections while preserving LAN connections when assigning a restrictive access profile', function () {
+    $removedIds = [];
+
+    $client = new class($removedIds) extends RouterOsV6Client
+    {
+        public function __construct(private array &$removedIds) {}
+
+        protected function connectAndLogin(Router $router, string $mode)
+        {
+            return fopen('php://memory', 'r+');
+        }
+
+        protected function command($socket, string $command, array $params = []): array
+        {
+            if ($command === '/ip/firewall/filter/print') {
+                return [['.id' => '*1', 'disabled' => 'false']];
+            }
+            if ($command === '/ip/firewall/connection/print') {
+                return [
+                    ['.id' => '*A', 'src-address' => '192.168.125.134:51000', 'dst-address' => '36.91.231.227:443'],
+                    ['.id' => '*B', 'src-address' => '192.168.125.134:51001', 'dst-address' => '192.168.25.50:8002'],
+                    ['.id' => '*C', 'src-address' => '192.168.125.99:51002', 'dst-address' => '36.91.231.227:443'],
+                ];
+            }
+            if ($command === '/ip/firewall/connection/remove') {
+                $this->removedIds[] = $params[0] ?? '';
+            }
+
+            return [];
+        }
+    };
+
+    $client->setAccessProfileAddress(
+        new Router(['name' => 'MikroTik 238']),
+        '192.168.125.134',
+        Device::PROFILE_ONLY_CHAT_GOOGLE,
+        'Pola B'
+    );
+
+    // Only the public WAN connection of 192.168.125.134 (*A) is flushed; LAN (*B) and other hosts (*C) remain untouched.
+    expect($removedIds)->toBe(['=.id=*A']);
 });

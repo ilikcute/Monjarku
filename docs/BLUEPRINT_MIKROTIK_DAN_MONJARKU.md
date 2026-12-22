@@ -245,7 +245,7 @@ Ketiga router (`236`, `237`, `238`) memiliki dua custom chain firewall dengan su
         - **Telegram:** `*.telegram.org`, `telegram.org`, `*t.me`, `*.tdesktop.com`, `*.telesco.pe`
         - **Google (tanpa YouTube):** `*.google.com`, `google.com`, `*.google.co.id`, `google.co.id`, `*.gstatic.com`, `*.googleapis.com`, `*.googleusercontent.com`, `*.ggpht.com`, `*.gvt1.com`, `*.gvt2.com`, `*.pki.goog`, `*.digicert.com`
         - **Web Kerja Tambahan:** **iLovePDF** (`*.ilovepdf.com`, `ilovepdf.com`, `*.iloveapi.com`), **IndoPaket** (`*.indopaket.co.id`, `indopaket.co.id`, `drr3ep4o5ez48.cloudfront.net`, `storage-indopaket.s3.ap-southeast-1.amazonaws.com`), **Indomaret** (`*.indomaret.co.id`, `indomaret.co.id`), **Shopee Help** (`help.shopee.co.id`, `cs.deo.shopeemobile.com`), **Linktree & Google Forms Shortlink** (`linktr.ee`, `*.linktr.ee`, `forms.gle`), **Perbankan Indonesia** (`*.klikbca.com`, `klikbca.com`, `*.bca.co.id`, `*.bankmandiri.co.id`, `*.koprabymandiri.com`, `*.bri.co.id`, `*.bni.co.id`, `*.bnidirect.co.id`, `*.bankbsi.co.id`, `*.cimbniaga.co.id`, `*.octoclicks.co.id`, `*.permatabank.com`, `*.permatanet.com`, `*.danamon.co.id`, `*.ocbc.id`, `*.btn.co.id`, `*.maybank.co.id`, `*.bpddiy.co.id`), dan aset CDN pendukung (`cdnjs.cloudflare.com`, `cdn.jsdelivr.net`).
-     4. **Penutup Ketat:** Reject semua domain HTTPS lain (`tls-host=*`), izinkan handshake/kelanjutan sesi TCP 443 yang sudah lolos di atas, lalu **DROP semua trafik internet lainnya**.
+     4. **Penutup Ketat:** Reject semua domain HTTPS lain (`tls-host=*`), reject IP game (`dst-address-list=nw-cat-game`) untuk menutup celah ECH/tanpa SNI tanpa berisiko memblokir IP bersama WhatsApp/Google, izinkan handshake/kelanjutan sesi TCP 443 yang sudah lolos di atas, lalu **DROP semua trafik internet lainnya**. Saat Monjarku menerapkan Pola A/B pada sebuah IP, koneksi WAN lama milik IP tersebut otomatis diputus (`conntrack remove`) agar sesi lama tidak bertahan lewat rule Fast-accept.
 
 ---
 
@@ -259,7 +259,7 @@ Ketiga router (`236`, `237`, `238`) memiliki dua custom chain firewall dengan su
    - IP tujuan otomatis dimasukkan sementara ke address-list:
      - `nw-cat-game` (Moonton, Mobile Legends, Garena, Free Fire, PUBG, Tencent/ProximaBeta, Steam, Roblox, Riot, HoYoverse, Epic, Supercell)
      - `nw-cat-streaming` (GoogleVideo, YouTube, Netflix, Twitch, Vidio)
-     - `nw-cat-sosmed` (TikTok, ByteOversea, Instagram, Facebook, FBCdn, X.com, Threads)
+     - `nw-cat-sosmed` (TikTok, ByteOversea, Instagram, Facebook, X.com, Threads — `*fbcdn*` dinonaktifkan agar CDN media WhatsApp tidak ikut tercampur)
    - Monjarku membaca daftar IP ini setiap menit untuk membantu klasifikasi kategori meskipun DNS cache TTL-nya sudah habis.
 
 ---

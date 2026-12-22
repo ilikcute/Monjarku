@@ -9,6 +9,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Facades\Config;
 use InvalidArgumentException;
 use RuntimeException;
+use Throwable;
 
 /**
  * Pure PHP MikroTik RouterOS v6 binary API client (ports 8728 TCP / 8729 TLS).
@@ -107,7 +108,7 @@ class RouterOsV6Client implements MikroTikClient
             } finally {
                 fclose($socket);
             }
-        } catch (\Throwable $e) {
+        } catch (Throwable $e) {
             return [
                 'ok' => false,
                 'message' => $e->getMessage(),
@@ -789,9 +790,59 @@ class RouterOsV6Client implements MikroTikClient
                     '=address='.$ip,
                     '=comment='.$safeComment,
                 ]);
+                // Drop existing public conntrack entries so Fast-accept (>6KB) does not keep pre-existing sessions alive.
+                $this->removePublicConnectionsBySrcIp($socket, $ip);
             }
         } finally {
             fclose($socket);
+        }
+    }
+
+    /**
+     * Terminate active public WAN connections for an IP without disrupting LAN/internal traffic.
+     *
+     * @param  resource  $socket
+     */
+    protected function removePublicConnectionsBySrcIp($socket, string $ip): void
+    {
+        $rows = null;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $rows = $this->command($socket, '/ip/firewall/connection/print', [
+                    '=.proplist=.id,src-address,dst-address',
+                ]);
+                break;
+            } catch (Throwable $e) {
+                if ($attempt === 0 && str_contains(strtolower($e->getMessage()), 'no such item')) {
+                    continue;
+                }
+
+                return;
+            }
+        }
+
+        if (! is_array($rows)) {
+            return;
+        }
+
+        foreach ($rows as $row) {
+            $id = $row['.id'] ?? '';
+            if ($id === '') {
+                continue;
+            }
+            [$srcIp] = $this->splitAddressPort((string) ($row['src-address'] ?? ''));
+            if ($srcIp !== $ip) {
+                continue;
+            }
+            [$dstIp] = $this->splitAddressPort((string) ($row['dst-address'] ?? ''));
+            if (! $dstIp || filter_var($dstIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                continue;
+            }
+            try {
+                $this->command($socket, '/ip/firewall/connection/remove', ['=.id='.$id]);
+            } catch (Throwable) {
+                // Connection may already have expired between print and remove.
+            }
         }
     }
 
@@ -910,7 +961,7 @@ class RouterOsV6Client implements MikroTikClient
 
             try {
                 return $this->command($socket, $command, $params);
-            } catch (\Throwable $e) {
+            } catch (Throwable $e) {
                 // Close on any trap/timeout/EOF so the next sub-collector starts with a clean session.
                 $this->closeReadSocket($routerId);
                 throw $e;
@@ -938,7 +989,7 @@ class RouterOsV6Client implements MikroTikClient
     /**
      * @return resource
      */
-    private function connectAndLogin(Router $router, string $mode)
+    protected function connectAndLogin(Router $router, string $mode)
     {
         $username = $mode === 'write' ? $router->write_username : $router->read_username;
         $password = $mode === 'write' ? $router->write_password : $router->read_password;
@@ -1023,7 +1074,7 @@ class RouterOsV6Client implements MikroTikClient
      * @param  array<int, string>  $params
      * @return array<int, array<string, string>>
      */
-    private function command($socket, string $command, array $params = []): array
+    protected function command($socket, string $command, array $params = []): array
     {
         $this->writeSentence($socket, array_merge([$command], $params));
         $response = $this->readResponse($socket);

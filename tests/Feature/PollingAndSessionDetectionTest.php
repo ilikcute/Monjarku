@@ -1162,3 +1162,82 @@ it('syncs FORCE-GMEDIA ISP pin list two-way and classifies Zoom/Meet/WhatsApp me
             ->where('devices.data.0.isp_pin_list', 'FORCE-GMEDIA')
         );
 });
+
+it('ignores blocked 0-byte/short TCP 443 attempts and keeps Pola B WhatsApp Meta traffic out of Media Sosial', function () {
+    Queue::fake();
+
+    $router = makeRouter(['name' => 'MikroTik 238', 'host' => '172.31.253.238']);
+    $sosmedCat = ServiceCategory::updateOrCreate(
+        ['slug' => 'sosmed'],
+        [
+            'name' => 'Media Sosial',
+            'color' => '#f59e0b',
+            'domain_patterns' => ['*.instagram.com', '*.facebook.com', '*.fbcdn.net', '*.tiktok.com'],
+            'is_active' => true,
+        ]
+    );
+    $meetingCat = ServiceCategory::updateOrCreate(
+        ['slug' => 'meeting-komunikasi'],
+        [
+            'name' => 'Meeting & Komunikasi',
+            'color' => '#3b82f6',
+            'domain_patterns' => ['*.zoom.us', '*.whatsapp.net', '*.whatsapp.com', '*.telegram.org'],
+            'is_active' => true,
+        ]
+    );
+    ServiceCategory::updateOrCreate(
+        ['slug' => 'lainnya'],
+        ['name' => 'Lainnya / Kerja', 'color' => '#10b981', 'domain_patterns' => [], 'is_active' => true]
+    );
+
+    $mock = Mockery::mock(RouterOsV6Client::class);
+    $mock->shouldReceive('withReadSession')->andReturnUsing(fn ($r, $cb) => $cb());
+    $mock->shouldReceive('fetchResource')->andReturn(['cpu_load' => 8, 'memory_used_mb' => 90, 'memory_total_mb' => 1024, 'uptime' => '3d', 'version' => '6.49.24']);
+    $mock->shouldReceive('fetchInterfaces')->andReturn([]);
+    $mock->shouldReceive('fetchDhcpLeases')->andReturn([]);
+    $mock->shouldReceive('fetchArpEntries')->andReturn([]);
+    $mock->shouldReceive('fetchSimpleQueues')->andReturn([]);
+    $mock->shouldReceive('lastQueueGroups')->andReturn([]);
+    $mock->shouldReceive('fetchActiveConnections')->andReturn([
+        // Dropped QUIC UDP 443 (0 reply bytes) & rejected TCP 443 handshake (<2KB) must NOT create Media Sosial activities.
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '163.70.138.174', 'dst_port' => 443, 'protocol' => 'udp', 'rx_bytes' => 0, 'tx_bytes' => 14_933],
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '157.240.13.63', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 420, 'tx_bytes' => 3_026],
+        // WhatsApp TCP 5222 on a shared Meta IP cached as facebook.com & nw-cat-sosmed must classify as whatsapp.net -> Meeting & Komunikasi.
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '57.144.9.33', 'dst_port' => 5222, 'protocol' => 'tcp', 'rx_bytes' => 210_402, 'tx_bytes' => 74_869],
+        // WhatsApp media HTTPS 443 on shared Meta IP (nw-cat-sosmed + CIDR fallback) for enforced Pola B must classify as whatsapp-media.meta -> Meeting & Komunikasi.
+        ['src_ip' => '192.168.125.19', 'dst_ip' => '57.144.152.141', 'dst_port' => 443, 'protocol' => 'tcp', 'rx_bytes' => 1_329_679, 'tx_bytes' => 771_474],
+    ]);
+    $mock->shouldReceive('fetchDnsCache')->andReturn([
+        '163.70.138.174' => 'i.instagram.com',
+        '157.240.13.63' => 'scontent-sub1-1.cdninstagram.com',
+        '57.144.9.33' => 'edge-star.facebook.com',
+    ]);
+    $mock->shouldReceive('fetchFirewallCounters')->andReturn([]);
+    $mock->shouldReceive('fetchAddressListIps')->andReturn([
+        'ALLOWED-INTERNET' => ['192.168.125.19'],
+        'netwatch-only-chat-google' => ['192.168.125.19'],
+        'nw-cat-sosmed' => ['57.144.9.33', '57.144.152.141'],
+    ]);
+    $mock->shouldReceive('lastAllowedComments')->andReturn([
+        '192.168.125.19' => 'RB CEKLIST POS SATPAM',
+    ]);
+    $mock->shouldReceive('fetchNeighbors')->andReturn([]);
+    $mock->shouldReceive('pingHost')->andReturn(['reachable' => true, 'latency_ms' => 12.0, 'packet_loss_percent' => 0]);
+    app()->instance(MikroTikClient::class, $mock);
+
+    app(PollingService::class)->pollRouter($router);
+
+    $dev = Device::where('ip_address', '192.168.125.19')->firstOrFail();
+
+    // No Media Sosial activities created from dropped probes or WhatsApp Meta traffic.
+    expect(DomainActivity::where('device_id', $dev->id)->where('service_category_id', $sosmedCat->id)->exists())->toBeFalse();
+
+    $waPort = DomainActivity::where('device_id', $dev->id)->where('domain', 'whatsapp.net')->first();
+    expect($waPort)->not->toBeNull();
+    expect($waPort->service_category_id)->toBe($meetingCat->id);
+
+    $waMedia = DomainActivity::where('device_id', $dev->id)->where('domain', 'whatsapp-media.meta')->first();
+    expect($waMedia)->not->toBeNull();
+    expect($waMedia->service_category_id)->toBe($meetingCat->id);
+    expect($waMedia->sample_targets)->toBe('57.144.152.141:443');
+});

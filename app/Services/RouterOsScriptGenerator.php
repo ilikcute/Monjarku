@@ -84,7 +84,6 @@ class RouterOsScriptGenerator
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*byteoversea* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-bytedance"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*instagram* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-ig"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*facebook* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-fb"
-/ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*fbcdn* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-fbcdn"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*x.com* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-x"
 /ip firewall mangle add chain=nw-detect-tls protocol=tcp dst-port=443 tls-host=*threads.net* action=add-dst-to-address-list address-list=nw-cat-sosmed address-list-timeout=1h passthrough=no comment="nw-tls-sosmed-threads"
 RSC;
