@@ -93,7 +93,7 @@ flowchart TD
         S25["Subnet Office 192.168.25.0/24\n(PC Staf, Server, VIP, WiFi Office)"]
         S48["Subnet DC 192.168.48.0/24\n(PC DC, Server IIS, WiFi DC)"]
         S125["Subnet FAD/Dev 192.168.125.0/24\n(PC FAD/Dev, CCTV, Pos Satpam)"]
-        DNS["DNS Internal Kantor\n192.168.25.246 & 192.168.25.137"]
+        DNS["DNS Internal Kantor\n192.168.25.246 & 192.168.25.237"]
         MON["Server Web Monjarku\n192.168.25.50:8002"]
     end
 
@@ -143,7 +143,7 @@ flowchart TD
 | **Interface List `LAN`** | `ether3-Lokal`, `ether12` | `ether3-Lokal`, `ether12` | `ether3-Lokal`, `ether12` |
 | **Interface List `WAN`** | `ether7-STARLINK`, `GMEDIA`, `ether1-GMEDIA`, `ether8`, `ether9` | `ether9_INDIBIZ100MB`, `ether2-2_INDIBIZ_LMDC`, `ether6` | `ether9-INDIBIZ_150MBPS`, `ether5-5_ASTINETN 10 DEDICATED` |
 | **ISP Aktif & Kapasitas** | Starlink (`192.168.1.2/24`) + GMedia (`202.46.148.102/32`) — **180 Mbps** | Indibiz 100M (`192.168.10.2/24`) + Indibiz LMDC (`192.168.30.2/24`) — **150 Mbps** | Indibiz 150M (`192.168.15.5/24`) + Astinet 10M Dedicated (`36.91.77.143/24`) — **160 Mbps** |
-| **DNS Server Router** | `192.168.25.246, 192.168.25.137` (`allow-remote-requests=yes`, cache `8192 KiB`, max-ttl `1w`) | Sama | Sama |
+| **DNS Server Router** | `192.168.25.246, 192.168.25.237` (`allow-remote-requests=yes`, cache `8192 KiB`, max-ttl `1w`) | Sama | Sama |
 | **Jumlah IP Whitelist (`ALLOWED-INTERNET`)** | 128 IP | 47 IP | 150 IP |
 | **Jumlah IP di Pola B** | 111 IP | 69 IP | 144 IP |
 
@@ -575,7 +575,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-windows-scheduler.ps1 -
 | **Grafik Dashboard kosong saat dibuka dari IP lain / server baru** | Scheduler belum berjalan sehingga tabel `traffic_metrics` kosong, atau `APP_URL` / Vite build belum dijalankan. | Jalankan `php artisan netwatch:poll`, pastikan task `NetWatch_Laravel_Scheduler` aktif di Windows Task Scheduler, dan jalankan `npm run build`. |
 | **Router tampil `OFFLINE` di Monjarku** | IP server Monjarku belum masuk whitelist `/ip service set api address=...` di MikroTik, atau akun API Read berubah. | Cek menu **Pengaturan Router → Tes Koneksi**, pastikan IP `192.168.25.50/32` ada di whitelist API port `8728` MikroTik. |
 | **Website kerja baru terblokir pada user Pola B** | Domain/CDN website tersebut belum masuk daftar whitelist `tls-host` di chain `netwatch-only-chat-google`. | Cek domain yang diakses di menu **Aktivitas Pengguna**, lalu tambahkan rule `accept protocol=tcp dst-port=443 tls-host=<domain>` di chain `netwatch-only-chat-google` **tepat di atas** rule `nw-b: Reject all other HTTPS domains` pada ketiga router. |
-| **Domain banyak tampil `(trafik-ip-langsung)` di 237/238** | Klien/AP WiFi memakai DNS internal (`192.168.25.246`) langsung lewat Core Switch tanpa melewati DNS MikroTik 237/238. | Arahkan DNS pada AP WiFi ke IP gateway MikroTik masing-masing (MikroTik sudah meneruskan ke `192.168.25.246, 192.168.25.137`), dan cek kolom `IP Tujuan` di menu Aktivitas. |
+| **Domain banyak tampil `(trafik-ip-langsung)` di 237/238** | Klien/AP WiFi memakai DNS internal (`192.168.25.246`) langsung lewat Core Switch tanpa melewati DNS MikroTik 237/238. | Arahkan DNS pada AP WiFi ke IP gateway MikroTik masing-masing (MikroTik sudah meneruskan ke `192.168.25.246, 192.168.25.237`), dan cek kolom `IP Tujuan` di menu Aktivitas. |
 | **1 IP muncul di dua router berbeda** | IP pernah dipindah gedung/router tapi lupa dihapus dari `ALLOWED-INTERNET` atau Pola B di router lama. | Buka menu **Laporan → Audit Duplikat IP Lintas Router**, cek rekomendasi **Router Utama**, lalu klik **Hapus dari {Router Lama}**. |
 | **Limit bandwidth tidak bisa dihapus dari Monjarku** | Queue tersebut adalah Simple Queue manual grup (mis. `1.1 VIP & Server`), bukan queue `netwatch-<IP>`. | Sengaja dilindungi Monjarku; ubah keanggotaan grup manual langsung melalui Winbox. |
 
