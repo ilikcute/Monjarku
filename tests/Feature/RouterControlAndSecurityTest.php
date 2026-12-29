@@ -233,11 +233,16 @@ it('enforces and relaxes work-hours scheduled access profiles automatically base
 });
 
 it('generates hardened MikroTik setup scripts that restrict DNS redirect to LAN and drop WAN DNS input', function () {
+    config()->set('netwatch.trusted_dns_servers', ['192.168.25.246', '192.168.25.237']);
+
     $router = new Router(['name' => 'Cabang Baru', 'host' => '172.31.253.239', 'port' => 8728, 'use_ssl' => false]);
     $script = app(RouterOsScriptGenerator::class)->generate($router, '192.168.25.50');
 
     expect($script)->toContain('in-interface-list=LAN protocol=udp dst-port=53 action=redirect');
     expect($script)->toContain('in-interface-list=LAN protocol=tcp dst-port=53 action=redirect');
+    expect($script)->toContain('src-address-list=!netwatch-trusted-dns');
+    expect($script)->toContain('list=netwatch-trusted-dns address=192.168.25.246');
+    expect($script)->toContain('list=netwatch-trusted-dns address=192.168.25.237');
     expect($script)->toContain('chain=input in-interface-list=WAN protocol=udp dst-port=53 action=drop');
     expect($script)->toContain('address=149.112.112.112');
 });

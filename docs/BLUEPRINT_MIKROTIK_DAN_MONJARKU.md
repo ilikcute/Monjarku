@@ -252,7 +252,7 @@ Ketiga router (`236`, `237`, `238`) memiliki dua custom chain firewall dengan su
 ### 4.6 NAT, Redirect DNS & Deteksi Kategori TLS-SNI (Mangle)
 
 1. **NAT Masquerade:** Setiap router melakukan `srcnat masquerade` keluar lewat masing-masing ISP aktif serta untuk subnet VPN (`10.10.20.0/24`, `172.10.10.0/24`, `10.10.10.0/24`, `10.20.30.0/24`). Router 236 & 238 juga memiliki aturan `dst-nat` (Port Forwarding) untuk server internal (Email, Web Cabang, Nextcloud, NAS, Ticketing, StockEdp).
-2. **Transparan DNS Redirect (`netwatch-dns-redirect-udp` & `tcp`):** Di ketiga router, permintaan DNS port 53 dari `in-interface-list=LAN` otomatis dibelokkan (`redirect`) ke DNS resolver MikroTik sendiri, agar nama domain tercatat di `/ip/dns/cache` untuk dibaca Monjarku.
+2. **Transparan DNS Redirect (`netwatch-dns-redirect-udp` & `tcp`):** Di ketiga router, permintaan DNS port 53 dari `in-interface-list=LAN` dengan pengecualian `src-address-list=!netwatch-trusted-dns` (`192.168.25.246`, `192.168.25.237`) otomatis dibelokkan (`redirect`) ke DNS resolver MikroTik sendiri, agar nama domain tercatat di `/ip/dns/cache` untuk dibaca Monjarku tanpa memicu *DNS infinite loop* pada server DNS internal.
 3. **Deteksi Kategori HTTPS Tanpa Membebani CPU (`mangle chain=nw-detect-tls` — 26 Rule):**
    - Pada chain `forward`, paket TCP port 443 (`connection-bytes=0-6000`, mengecualikan `src-address-list=!netwatch-only-chat-google` agar tidak terjadi inspeksi ganda pada user Pola B) melompat ke `nw-detect-tls`.
    - Timeout conntrack disetel hemat resource (`tcp-established-timeout=1h`, `tcp-unacked-timeout=30s`, `tcp-max-retrans-timeout=30s`) dan Parent Simple Queue 238 memakai `default-small` (tanpa Double-PCQ).
