@@ -562,6 +562,7 @@ class RouterOsV6Client implements MikroTikClient
                     '=.id='.$existingId,
                     '=target='.$target,
                     '=max-limit='.$maxLimit,
+                    '=queue=default/default',
                     '=disabled=no',
                 ]);
 
@@ -577,6 +578,7 @@ class RouterOsV6Client implements MikroTikClient
                     '=name='.$safeName,
                     '=target='.$target,
                     '=max-limit='.$maxLimit,
+                    '=queue=default/default',
                     '=comment=Managed by NetWatch',
                 ];
                 if ($placeBefore !== null) {
